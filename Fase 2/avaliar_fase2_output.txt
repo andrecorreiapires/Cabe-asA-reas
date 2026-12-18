@@ -1,0 +1,63 @@
+A executar avaliação lossless rigorosa em 19 imagens de TEST (Planos de Cor)...
+
+  [01/19] 2.1.01.tiff    | P1: 6.003 | P2: 5.907 | P3: 5.969 | P4: 5.919 bpc [LOSSLESS OK]
+  [02/19] 2.1.02.tiff    | P1: 6.336 | P2: 6.246 | P3: 6.229 | P4: 6.168 bpc [LOSSLESS OK]
+  [03/19] 2.1.03.tiff    | P1: 4.648 | P2: 4.546 | P3: 4.443 | P4: 4.407 bpc [LOSSLESS OK]
+  [04/19] 2.1.07.tiff    | P1: 5.128 | P2: 4.964 | P3: 4.901 | P4: 4.890 bpc [LOSSLESS OK]
+  [05/19] 2.1.08.tiff    | P1: 4.939 | P2: 5.005 | P3: 4.943 | P4: 4.943 bpc [LOSSLESS OK]
+  [06/19] 2.1.09.tiff    | P1: 4.646 | P2: 4.704 | P3: 4.636 | P4: 4.625 bpc [LOSSLESS OK]
+  [07/19] 2.2.02.tiff    | P1: 4.580 | P2: 4.509 | P3: 4.482 | P4: 4.473 bpc [LOSSLESS OK]
+  [08/19] 2.2.03.tiff    | P1: 4.569 | P2: 4.669 | P3: 4.549 | P4: 4.550 bpc [LOSSLESS OK]
+  [09/19] 2.2.04.tiff    | P1: 5.286 | P2: 5.213 | P3: 5.139 | P4: 5.133 bpc [LOSSLESS OK]
+  [10/19] 2.2.06.tiff    | P1: 4.846 | P2: 4.852 | P3: 4.849 | P4: 4.843 bpc [LOSSLESS OK]
+  [11/19] 2.2.07.tiff    | P1: 4.828 | P2: 4.855 | P3: 4.817 | P4: 4.804 bpc [LOSSLESS OK]
+  [12/19] 2.2.10.tiff    | P1: 4.523 | P2: 4.220 | P3: 4.161 | P4: 4.127 bpc [LOSSLESS OK]
+  [13/19] 2.2.12.tiff    | P1: 5.197 | P2: 4.816 | P3: 4.807 | P4: 4.786 bpc [LOSSLESS OK]
+  [14/19] 2.2.15.tiff    | P1: 5.199 | P2: 4.900 | P3: 4.876 | P4: 4.857 bpc [LOSSLESS OK]
+  [15/19] 2.2.17.tiff    | P1: 5.573 | P2: 5.659 | P3: 5.571 | P4: 5.566 bpc [LOSSLESS OK]
+  [16/19] 2.2.20.tiff    | P1: 5.076 | P2: 5.086 | P3: 5.069 | P4: 5.061 bpc [LOSSLESS OK]
+  [17/19] 2.2.24.tiff    | P1: 5.351 | P2: 5.302 | P3: 5.288 | P4: 5.272 bpc [LOSSLESS OK]
+  [18/19] 3.2.25.tiff    | P1: 5.394 | P2: 5.384 | P3: 5.326 | P4: 5.229 bpc [LOSSLESS OK]
+  [19/19] wash-ir.tiff   | P1: 6.446 | P2: 6.310 | P3: 6.325 | P4: 6.300 bpc [LOSSLESS OK]
+
+============================================================================================================================
+TABELA I — DESEMPENHO DAS 4 PIPELINES (PLANOS DE COR) E CODECS PADRÃO NO CONJUNTO DE TEST (bpc)
+============================================================================================================================
+PIPELINE / CODEC                       |     Q1 |  MEDIANA |     Q3 |    IIQ | MÉDIA ± DP        | T_ENC (s) | T_DEC (s)
+----------------------------------------------------------------------------------------------------------------------------
+P1: RGB + GAP + GR Global              |  4.738 |    5.128 |  5.373 |  0.634 |  5.188 ± 0.557    |     3.109 |    10.561
+P2: RGB + Average + GR Blocos          |  4.760 |    4.964 |  5.343 |  0.582 |  5.113 ± 0.558    |     2.872 |     5.161
+P3: RGB + GAP + GR Blocos (32x32)      |  4.722 |    4.901 |  5.307 |  0.585 |  5.073 ± 0.580    |     3.631 |     9.879
+P4: RGB + GAP + Context-Adaptive GR    |  4.706 |    4.890 |  5.251 |  0.545 |  5.050 ± 0.571    |     5.757 |    15.206
+----------------------------------------------------------------------------------------------------------------------------
+Ref: PNG                               |  4.748 |    5.039 |  5.373 |  0.625 |  5.175 ± 0.550    |     0.529 |     0.042
+Ref: JPEG2000                          |  4.698 |    4.874 |  5.339 |  0.641 |  5.087 ± 0.620    |     0.684 |     0.550
+Ref: WebP                              |  4.335 |    4.606 |  5.087 |  0.752 |  4.664 ± 0.531    |     1.718 |     0.063
+============================================================================================================================
+
+[TESTE DE FRIEDMAN — 4 Pipelines] Chi2 = 38.4316, p-value = 2.2901e-08
+
+[TESTES PAREADOS DE WILCOXON SIGNED-RANK (Correção Holm-Bonferroni)]
+  • P4 vs. P1 (GAP + GR Global)                | Delta Med = -0.238 bpc | W =   2.0 | p_adj = 5.7220e-05 [Significativo (p < 0.05)]
+  • P4 vs. P2 (Average + GR Blocos)            | Delta Med = -0.074 bpc | W =   3.0 | p_adj = 5.7220e-05 [Significativo (p < 0.05)]
+  • P4 vs. P3 (GAP + GR Blocos 32x32)          | Delta Med = -0.011 bpc | W =   2.0 | p_adj = 5.7220e-05 [Significativo (p < 0.05)]
+  • P4 vs. PNG                                 | Delta Med = -0.150 bpc | W =   8.0 | p_adj = 1.9073e-04 [Significativo (p < 0.05)]
+  • P4 vs. JPEG2000                            | Delta Med = +0.016 bpc | W =  42.0 | p_adj = 3.2341e-02 [Significativo (p < 0.05)]
+  • P4 vs. WebP                                | Delta Med = +0.284 bpc | W =   0.0 | p_adj = 2.2888e-05 [Significativo (p < 0.05)]
+
+============================================================================================================================
+TABELA II — ESTUDO DE ABLAÇÃO DA PIPELINE P4 (Inclui Overhead Real de Cabeçalhos e Blocos)
+============================================================================================================================
+CONFIGURAÇÃO / ABLAÇÃO                           |  MEDIANA |    IIQ | IMPACTO (Delta) | p_adj (Wilcoxon)
+----------------------------------------------------------------------------------------------------------------------------
+Completa (P4): RGB + GAP + Context-Adapt. GR     |    4.890 |  0.545 |    0.000 (Base) |                —
+Abl. 1: Substituir GAP por MED                   |    5.026 |  0.527 |      +0.136 bpc |       2.6703e-05
+Abl. 2: Substituir GAP por Paeth                 |    5.077 |  0.534 |      +0.187 bpc |       2.6703e-05
+Abl. 3: Substituir GAP por Average               |    4.887 |  0.552 |      -0.002 bpc |       3.9546e-01
+Abl. 4: Substituir GAP por SUB (1D)              |    5.092 |  0.536 |      +0.202 bpc |       2.6703e-05
+Abl. 5: Context-GR -> GR Blocos 32x32 (P3)       |    4.901 |  0.585 |      +0.011 bpc |       3.4332e-05
+Abl. 6: Context-GR -> GR Global (P1)             |    5.128 |  0.634 |      +0.238 bpc |       3.4332e-05
+Abl. 7: Remover Preditor (-GAP -> NONE)          |    9.758 |  0.178 |      +4.868 bpc |       2.6703e-05
+============================================================================================================================
+
+[INFO] Gráficos guardados: 'fase2_fig1_pipelines_vs_codecs.png' e 'fase2_fig2_estudo_ablacao.png'

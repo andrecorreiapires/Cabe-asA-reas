@@ -1,881 +1,953 @@
 """
-codec_core.py — Núcleo do Codec Lossless por Planos de Cor (Fase 2 - Teoria da Informação)
+codec_core.py — Núcleo do Codec Lossless TIC3 (Fase 2 - Teoria da Informação)
 
-Arquitetura Modular sobre Planos de Cor Independentes (R, G, B ou Grayscale):
-  1. Separação em Planos de Cor Nativos:
-     - Cada plano de cor (R, G, B) é processado de forma independente, sem transformadas
-       de espaço de cor, preservando diretamente os valores inteiros uint8 originais.
+Arquitetura modular bit-a-bit compatível com `avaliar_test_final.py` (TIC3, 13 bytes):
+  1. Transformada de cor reversível em aritmética inteira exata:
+       - 'RGB' : planos nativos (sem transformada)
+       - 'SG'  : Subtract Green (R - G, G, B - G)
+       - 'RCT' : Reversible Color Transform (JPEG 2000: Y, Cb, Cr)
 
-  2. Predição Espacial 2D Causal (por plano de cor):
-     - 'NONE'    : Sem predição espacial (codifica diretamente os valores do plano)
-     - 'SUB'     : Preditor 1D Horizontal (W)
-     - 'UP'      : Preditor 1D Vertical (N)
-     - 'AVERAGE' : Preditor Linear 2D Média ((W + N) // 2)
-     - 'PAETH'   : Preditor Não-Linear Paeth (padrão PNG)
-     - 'MED'     : Median Edge Detector (padrão JPEG-LS / LOCO-I)
-     - 'GAP'     : Gradient-Adjusted Prediction (padrão CALIC)
+  2. Predição espacial causal 2D (por plano):
+       - 'SUB'     : preditor 1D horizontal (W)
+       - 'AVERAGE' : preditor 2D média inteira ((W + N) >> 1)
+       - 'MED'     : Median Edge Detector (JPEG-LS / LOCO-I)
+       - 'PAETH'   : preditor não linear Paeth (PNG)
+       - 'GAP'     : Gradient-Adjusted Prediction (CALIC, 7 píxeis causais)
 
-  3. Codificação Entrópica (com Mapeamento ZigZag de Rice para resíduos com sinal):
-     - 'GR_GLOBAL'     : Golomb-Rice adaptativo com parâmetro k ótimo global por plano
-     - 'GR_BLOCOS'     : Golomb-Rice adaptativo por blocos BxB (k ótimo local empacotado a 4 bits)
-     - 'LZ77'          : Compressão baseada em dicionário deslizante (DEFLATE/zlib)
-     - 'GR_CONTEXTO'   : Golomb-Rice adaptativo causal píxel a píxel (4 contextos de gradiente
-                         dh + dv com média móvel de erros e esquecimento N_reset=64; zero overhead de k)
-     - 'RLE_GR_BLOCOS' : Codificação de corridas de zeros (Zero-Run RLE) seguida de
-                         Golomb-Rice adaptativo por blocos
+  3. Codificação entrópica (mapeamento ZigZag + Golomb-Rice com código de escape):
+       - 'GR_GLOBAL'       : parâmetro k ótimo global por plano
+       - 'GR_BLOCOS'       : k ótimo por blocos BxB (omissão: 32×32, empacotado a 4 bits)
+       - 'GR_CONTEXTO'     : adaptativo causal píxel a píxel, limiar 0.75·μ (P4 original)
+       - 'GR_CONTEXTO_OPT' : adaptativo causal píxel a píxel, limiar 0.50·μ (P4 otimizada)
+
+Pipeline vencedora (por omissão): RCT + AVERAGE + GR_BLOCOS (32×32).
+Cabeçalho TIC3 (13 bytes, big-endian `>4sBHHBBBB`):
+  MAGIC(4) = b"TIC3" | VERSION(1) = 3 | H(2) | W(2) | C(1) | COLOR_ID(1) | PRED_ID(1) | ENT_ID(1)
 """
 
+from __future__ import annotations
+
 import struct
-import zlib
+import sys
 from pathlib import Path
+from typing import Optional
+
 import numpy as np
 from PIL import Image
 
-MAGIC_BYTES = b"TIC2"
-VERSION = 2
+# ==============================================================================
+# Constantes do formato TIC3 (idênticas a `avaliar_test_final.py`)
+# ==============================================================================
 
-MODOS_PRED = {
-    "NONE": 0,
-    "SUB": 1,
-    "UP": 2,
-    "AVERAGE": 3,
-    "PAETH": 4,
-    "MED": 5,
-    "GAP": 6,
+TIC3_MAGIC = b"TIC3"
+TIC3_VERSION = 3
+TIC3_HEADER_FMT = ">4sBHHBBBB"
+TIC3_HEADER_SIZE = struct.calcsize(TIC3_HEADER_FMT)  # 13 bytes
+
+TRANSFORMADAS: tuple[str, ...] = ("RGB", "SG", "RCT")
+PREDITORES: tuple[str, ...] = ("GAP", "AVERAGE", "MED", "PAETH", "SUB")
+CODIFICADORES: tuple[str, ...] = ("GR_GLOBAL", "GR_BLOCOS", "GR_CONTEXTO", "GR_CONTEXTO_OPT")
+
+COLOR_ID = {nome: i for i, nome in enumerate(TRANSFORMADAS)}
+PRED_ID = {nome: i for i, nome in enumerate(PREDITORES)}
+ENT_ID = {nome: i for i, nome in enumerate(CODIFICADORES)}
+
+TAMANHO_BLOCO = 32
+K_MAX = 10
+ESCAPE_Q = 31
+CTX_RESET = 64
+
+EXTENSOES_PERDAS = (".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".avif", ".heic", ".heif")
+
+DEFAULT_PIPELINE = "RCT_AVG_BLK"
+
+PIPELINES: dict[str, tuple[str, str, str]] = {
+    # Pipeline vencedora (por omissão)
+    "RCT_AVG_BLK":    ("RCT", "AVERAGE", "GR_BLOCOS"),
+    # Ablações em torno da vencedora (idênticas a `avaliar_test_final.py`)
+    "RGB_AVG_BLK":    ("RGB", "AVERAGE", "GR_BLOCOS"),
+    "SG_AVG_BLK":     ("SG",  "AVERAGE", "GR_BLOCOS"),
+    "RCT_GAP_BLK":    ("RCT", "GAP",     "GR_BLOCOS"),
+    "RCT_AVG_GLB":    ("RCT", "AVERAGE", "GR_GLOBAL"),
+    "RCT_AVG_CTX":    ("RCT", "AVERAGE", "GR_CONTEXTO"),
+    "RCT_AVG_CTXOPT": ("RCT", "AVERAGE", "GR_CONTEXTO_OPT"),
+    # Baselines da Fase 2 (planos RGB nativos)
+    "P1":             ("RGB", "GAP",     "GR_GLOBAL"),
+    "P2":             ("RGB", "AVERAGE", "GR_BLOCOS"),
+    "P3":             ("RGB", "GAP",     "GR_BLOCOS"),
+    "P4":             ("RGB", "GAP",     "GR_CONTEXTO"),
+    "P4_OPT":         ("RGB", "GAP",     "GR_CONTEXTO_OPT"),
 }
-MODOS_PRED_INV = {v: k for k, v in MODOS_PRED.items()}
-
-MODOS_ENT = {
-    "GR_GLOBAL": 0,
-    "GR_BLOCOS": 1,
-    "LZ77": 2,
-    "GR_CONTEXTO": 3,
-    "RLE_GR_BLOCOS": 4,
-}
-MODOS_ENT_INV = {v: k for k, v in MODOS_ENT.items()}
-
-# Pipelines experimentais para a Fase 2 (operando sobre planos de cor independentes):
-#   - P1: Baseline sem adaptação local (GAP + GR Global)
-#   - P2: Compromisso velocidade/taxa (Average + GR Blocos 32x32)
-#   - P3: Adaptação estática por blocos (GAP + GR Blocos 32x32 — antiga P4)
-#   - P4: Adaptação causal píxel a píxel sem overhead de k (GAP + Context-Adaptive GR)
-#   - P5: Candidata experimental com corridas de zeros (GAP + Zero-Run RLE + GR Blocos)
-PIPELINES = {
-    "P1": ("GAP", "GR_GLOBAL", 32),
-    "P2": ("AVERAGE", "GR_BLOCOS", 32),
-    "P3": ("GAP", "GR_BLOCOS", 32),
-    "P4": ("GAP", "GR_CONTEXTO", 32),
-    "P5": ("GAP", "RLE_GR_BLOCOS", 32),
-}
 
 
 # ==============================================================================
-# 1. SEPARAÇÃO E RECONSTRUÇÃO DOS PLANOS DE COR NATIVOS (R, G, B / GRAYSCALE)
+# 1. Leitor / Escritor de bits (fluxo real alinhado ao byte, MSB-first)
 # ==============================================================================
-def separar_planos_cor(img: np.ndarray) -> list[np.ndarray]:
-    """Extrai os planos de cor nativos (R, G, B ou canal único) como matrizes int32."""
-    if img.ndim == 2:
-        return [img.astype(np.int32)]
-    elif img.ndim == 3 and img.shape[2] == 3:
-        return [
-            img[:, :, 0].astype(np.int32),  # Plano R
-            img[:, :, 1].astype(np.int32),  # Plano G
-            img[:, :, 2].astype(np.int32),  # Plano B
-        ]
-    else:
-        raise ValueError(f"Formato de imagem não suportado: {img.shape}")
+
+class BitWriter:
+    """Escritor de bits linear O(N) para bytearray (MSB-first)."""
+
+    __slots__ = ("buf", "acc", "nbits")
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.acc = 0
+        self.nbits = 0
+
+    def write_bits(self, value: int, count: int) -> None:
+        acc = (self.acc << count) | value
+        nbits = self.nbits + count
+        buf = self.buf
+        while nbits >= 8:
+            nbits -= 8
+            buf.append((acc >> nbits) & 0xFF)
+            acc &= (1 << nbits) - 1 if nbits else 0
+        self.acc = acc
+        self.nbits = nbits
+
+    def align_to_byte(self) -> int:
+        pad = 0
+        if self.nbits > 0:
+            pad = 8 - self.nbits
+            self.buf.append((self.acc << pad) & 0xFF)
+            self.acc = 0
+            self.nbits = 0
+        return pad
 
 
-def juntar_planos_cor(planos: list[np.ndarray]) -> np.ndarray:
-    """Recompõe a imagem uint8 original a partir dos planos de cor reconstruídos."""
-    if len(planos) == 1:
-        return np.clip(planos[0], 0, 255).astype(np.uint8)
-    elif len(planos) == 3:
-        img_rec = np.stack(planos, axis=-1)
-        return np.clip(img_rec, 0, 255).astype(np.uint8)
-    else:
-        raise ValueError(f"Número de planos inválido: {len(planos)}")
+class BitReader:
+    """Leitor de bits linear O(N) (MSB-first)."""
 
+    __slots__ = ("data", "pos", "length", "acc", "nbits")
 
-# ==============================================================================
-# 2. PREDITORES ESPACIAIS 2D CAUSAIS (CODIFICAÇÃO VETORIZADA + DESCODIFICAÇÃO)
-# ==============================================================================
-def _construir_pad_causal(plano: np.ndarray) -> np.ndarray:
-    """Cria a moldura causal (2 linhas no topo, 2 colunas à esquerda, 1 coluna replicada à direita)."""
-    c = plano.astype(np.int32)
-    H, W_dim = c.shape
-    pad = np.zeros((H + 2, W_dim + 3), dtype=np.int32)
-    pad[2:, 2:2 + W_dim] = c
-    pad[2:, 2 + W_dim] = c[:, -1]
-    return pad
+    def __init__(self, data: bytes, offset: int = 0) -> None:
+        self.data = data
+        self.pos = offset
+        self.length = len(data)
+        self.acc = 0
+        self.nbits = 0
 
+    def read_bits(self, count: int) -> int:
+        if count == 0:
+            return 0
+        acc = self.acc
+        nbits = self.nbits
+        data = self.data
+        pos = self.pos
+        length = self.length
+        while nbits < count:
+            if pos >= length:
+                raise EOFError("Fim inesperado do bitstream TIC3.")
+            acc = (acc << 8) | data[pos]
+            pos += 1
+            nbits += 8
+        nbits -= count
+        val = (acc >> nbits) & ((1 << count) - 1)
+        self.acc = acc & ((1 << nbits) - 1) if nbits else 0
+        self.nbits = nbits
+        self.pos = pos
+        return val
 
-def _calcular_gradientes_causais(pad: np.ndarray, H: int, W_dim: int) -> tuple[np.ndarray, np.ndarray]:
-    """Calcula os gradientes causais horizontal (dh) e vertical (dv) de cada píxel."""
-    W = pad[2:, 1:1 + W_dim]
-    WW = pad[2:, 0:W_dim]
-    N = pad[1:1 + H, 2:2 + W_dim]
-    NW = pad[1:1 + H, 1:1 + W_dim]
-    NE = pad[1:1 + H, 3:3 + W_dim]
-    NN = pad[0:H, 2:2 + W_dim]
-    NNE = pad[0:H, 3:3 + W_dim]
+    def read_gr(self, k: int, nbits_esc: int) -> int:
+        acc = self.acc
+        nbits = self.nbits
+        data = self.data
+        pos = self.pos
+        length = self.length
 
-    dh = np.abs(W - WW) + np.abs(N - NW) + np.abs(NE - N)
-    dv = np.abs(W - NW) + np.abs(N - NN) + np.abs(NE - NNE)
-    return dh, dv
+        q = 0
+        while q < ESCAPE_Q:
+            if nbits == 0:
+                if pos >= length:
+                    raise EOFError("Fim inesperado ao ler quociente unário.")
+                acc = data[pos]
+                pos += 1
+                nbits = 8
+            nbits -= 1
+            if ((acc >> nbits) & 1) == 0:
+                break
+            q += 1
 
-
-def predizer_plano_encode(plano: np.ndarray, modo: str) -> np.ndarray:
-    """
-    Calcula os resíduos de predição e = x - x_hat para um plano de cor 2D (H, W).
-    Usa fronteiras causais de zeros (topo e esquerda) e réplica da última coluna à direita
-    para garantir reconstrução 100% determinística no descodificador.
-    """
-    c = plano.astype(np.int32)
-    if modo == "NONE":
-        return c.copy()
-
-    H, W_dim = c.shape
-    pad = _construir_pad_causal(c)
-
-    W = pad[2:, 1:1 + W_dim]
-    N = pad[1:1 + H, 2:2 + W_dim]
-    NW = pad[1:1 + H, 1:1 + W_dim]
-    NE = pad[1:1 + H, 3:3 + W_dim]
-
-    if modo == "SUB":
-        pred = W
-    elif modo == "UP":
-        pred = N
-    elif modo == "AVERAGE":
-        pred = (W + N) >> 1
-    elif modo == "PAETH":
-        p = W + N - NW
-        pa = np.abs(p - W)
-        pb = np.abs(p - N)
-        pc = np.abs(p - NW)
-        pred = np.where((pa <= pb) & (pa <= pc), W, np.where(pb <= pc, N, NW))
-    elif modo == "MED":
-        max_ab = np.maximum(W, N)
-        min_ab = np.minimum(W, N)
-        pred = np.where(NW >= max_ab, min_ab, np.where(NW <= min_ab, max_ab, W + N - NW))
-    elif modo == "GAP":
-        dh, dv = _calcular_gradientes_causais(pad, H, W_dim)
-        diff = dv - dh
-
-        pred_f = (W + N) * 0.5 + (NE - NW) * 0.25
-        pred_f = np.where(diff > 32, (pred_f + W) * 0.5,
-                 np.where(diff > 8, (3.0 * pred_f + W) * 0.25,
-                 np.where(diff < -32, (pred_f + N) * 0.5,
-                 np.where(diff < -8, (3.0 * pred_f + N) * 0.25, pred_f))))
-        pred_f = np.where(diff > 80, W, np.where(diff < -80, N, pred_f))
-        pred = np.round(pred_f).astype(np.int32)
-    else:
-        raise ValueError(f"Modo de preditor desconhecido: {modo}")
-
-    return c - pred
-
-
-def reconstruir_plano_decode(residuos: np.ndarray, modo: str) -> np.ndarray:
-    """Reconstrói exatamente o plano de cor 2D (H, W) a partir dos resíduos e = x - x_hat."""
-    res = residuos.astype(np.int32)
-    if modo == "NONE":
-        return res.copy()
-
-    H, W_dim = res.shape
-    pad = np.zeros((H + 2, W_dim + 3), dtype=np.int32)
-
-    if modo == "UP":
-        for y in range(H):
-            py = y + 2
-            linha = pad[py - 1, 2:2 + W_dim] + res[y]
-            pad[py, 2:2 + W_dim] = linha
-            pad[py, 2 + W_dim] = linha[-1]
-        return pad[2:, 2:2 + W_dim]
-
-    if modo == "SUB":
-        for y in range(H):
-            py = y + 2
-            linha = np.cumsum(res[y])
-            pad[py, 2:2 + W_dim] = linha
-            pad[py, 2 + W_dim] = linha[-1]
-        return pad[2:, 2:2 + W_dim]
-
-    prev_row = [0] * (W_dim + 3)
-    prev2_row = [0] * (W_dim + 3)
-    rnd = round
-
-    for y in range(H):
-        row_res = res[y].tolist()
-        cur_row = [0] * (W_dim + 3)
-
-        if modo == "AVERAGE":
-            for x in range(W_dim):
-                cur_row[x + 2] = ((cur_row[x + 1] + prev_row[x + 2]) >> 1) + row_res[x]
-        elif modo == "PAETH":
-            for x in range(W_dim):
-                a = cur_row[x + 1]
-                b = prev_row[x + 2]
-                c_val = prev_row[x + 1]
-                p = a + b - c_val
-                d1 = p - a
-                pa = -d1 if d1 < 0 else d1
-                d2 = p - b
-                pb = -d2 if d2 < 0 else d2
-                d3 = p - c_val
-                pc = -d3 if d3 < 0 else d3
-                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c_val)
-                cur_row[x + 2] = pred + row_res[x]
-        elif modo == "MED":
-            for x in range(W_dim):
-                a = cur_row[x + 1]
-                b = prev_row[x + 2]
-                d = prev_row[x + 1]
-                mx = a if a >= b else b
-                mn = a if a <= b else b
-                pred = mn if d >= mx else (mx if d <= mn else (a + b - d))
-                cur_row[x + 2] = pred + row_res[x]
-        elif modo == "GAP":
-            for x in range(W_dim):
-                w = cur_row[x + 1]
-                ww = cur_row[x]
-                n = prev_row[x + 2]
-                nw = prev_row[x + 1]
-                ne = prev_row[x + 3]
-                nn = prev2_row[x + 2]
-                nne = prev2_row[x + 3]
-
-                t1 = w - ww
-                t2 = n - nw
-                t3 = ne - n
-                dh = (-t1 if t1 < 0 else t1) + (-t2 if t2 < 0 else t2) + (-t3 if t3 < 0 else t3)
-
-                t4 = w - nw
-                t5 = n - nn
-                t6 = ne - nne
-                dv = (-t4 if t4 < 0 else t4) + (-t5 if t5 < 0 else t5) + (-t6 if t6 < 0 else t6)
-
-                diff = dv - dh
-                if diff > 80:
-                    pred = w
-                elif diff < -80:
-                    pred = n
-                else:
-                    pf = (w + n) * 0.5 + (ne - nw) * 0.25
-                    if diff > 32:
-                        pf = (pf + w) * 0.5
-                    elif diff > 8:
-                        pf = (3.0 * pf + w) * 0.25
-                    elif diff < -32:
-                        pf = (pf + n) * 0.5
-                    elif diff < -8:
-                        pf = (3.0 * pf + n) * 0.25
-                    pred = rnd(pf)
-                cur_row[x + 2] = pred + row_res[x]
-
-        cur_row[2 + W_dim] = cur_row[1 + W_dim]
-        pad[y + 2] = cur_row
-        prev2_row = prev_row
-        prev_row = cur_row
-
-    return pad[2:, 2:2 + W_dim]
-
-
-# ==============================================================================
-# 3. MAPEAMENTO ZIGZAG & EMPACOTAMENTO BINÁRIO GOLOMB-RICE / RLE / LZ77
-# ==============================================================================
-def mapear_zigzag(residuos: np.ndarray) -> np.ndarray:
-    """Mapeamento bijetivo de Rice: converte inteiros com sinal em não-negativos [0, 1, 2, ...]."""
-    r = residuos.astype(np.int32)
-    return np.where(r >= 0, 2 * r, -2 * r - 1)
-
-
-def reverter_zigzag(u: np.ndarray) -> np.ndarray:
-    """Inversa exata do mapeamento ZigZag de Rice."""
-    u32 = u.astype(np.int32)
-    return np.where((u32 & 1) == 0, u32 >> 1, -((u32 + 1) >> 1))
-
-
-def _empacotar_stream_golomb_rice(u_blocos: list[np.ndarray], ks: list[int]) -> bytes:
-    """Empacota múltiplos blocos de inteiros u >= 0 com códigos Golomb-Rice (M = 2^k) num bitstream real."""
-    listas_bits = []
-    for u, k in zip(u_blocos, ks):
-        q = u >> k
-        r = u & ((1 << k) - 1)
-        comprimentos = (q + 1 + k).astype(np.int32)
-        total_bits = int(np.sum(comprimentos))
-        bits = np.zeros(total_bits, dtype=np.uint8)
-
-        finais = np.cumsum(comprimentos)
-        inicios = finais - comprimentos
-
-        diff_arr = np.zeros(total_bits + 1, dtype=np.int32)
-        np.add.at(diff_arr, inicios, 1)
-        np.add.at(diff_arr, inicios + q, -1)
-        bits[:] = np.cumsum(diff_arr[:-1]).astype(np.uint8)
-
-        for b_idx in range(k):
-            shift = k - 1 - b_idx
-            pos = inicios + q + 1 + b_idx
-            bits[pos] = ((r >> shift) & 1).astype(np.uint8)
-
-        listas_bits.append(bits)
-
-    todos_bits = np.concatenate(listas_bits) if listas_bits else np.array([], dtype=np.uint8)
-    return np.packbits(todos_bits).tobytes()
-
-
-def _empacotar_stream_golomb_rice_pixelwise(u_flat: np.ndarray, k_flat: np.ndarray) -> bytes:
-    """Empacota inteiros u >= 0 com um parâmetro k[i] individual por símbolo num bitstream real."""
-    u_np = u_flat.astype(np.int32)
-    k_np = k_flat.astype(np.int32)
-    q = u_np >> k_np
-    r = u_np & ((1 << k_np) - 1)
-    comprimentos = q + 1 + k_np
-    total_bits = int(np.sum(comprimentos))
-    bits = np.zeros(total_bits, dtype=np.uint8)
-
-    finais = np.cumsum(comprimentos)
-    inicios = finais - comprimentos
-
-    diff_arr = np.zeros(total_bits + 1, dtype=np.int32)
-    np.add.at(diff_arr, inicios, 1)
-    np.add.at(diff_arr, inicios + q, -1)
-    bits[:] = np.cumsum(diff_arr[:-1]).astype(np.uint8)
-
-    max_k = int(np.max(k_np)) if len(k_np) > 0 else 0
-    for b_idx in range(max_k):
-        mask = k_np > b_idx
-        shift = k_np[mask] - 1 - b_idx
-        pos = inicios[mask] + q[mask] + 1 + b_idx
-        bits[pos] = ((r[mask] >> shift) & 1).astype(np.uint8)
-
-    return np.packbits(bits).tobytes()
-
-
-def _desempacotar_stream_golomb_rice(payload: bytes, tamanhos_blocos: list[int], ks: list[int]) -> list[np.ndarray]:
-    """Desempacota exatamente os inteiros u >= 0 a partir do bitstream Golomb-Rice empacotado."""
-    bits_list = np.unpackbits(np.frombuffer(payload, dtype=np.uint8)).tolist()
-    idx_zero = bits_list.index
-    ptr = 0
-    blocos_u = []
-
-    for n_simbolos, k in zip(tamanhos_blocos, ks):
-        u_out = [0] * n_simbolos
-        if k == 0:
-            for i in range(n_simbolos):
-                z = idx_zero(0, ptr)
-                u_out[i] = z - ptr
-                ptr = z + 1
+        if q == ESCAPE_Q:
+            while nbits < nbits_esc:
+                if pos >= length:
+                    raise EOFError("Fim inesperado ao ler símbolo em escape.")
+                acc = (acc << 8) | data[pos]
+                pos += 1
+                nbits += 8
+            nbits -= nbits_esc
+            u = (acc >> nbits) & ((1 << nbits_esc) - 1)
         else:
-            for i in range(n_simbolos):
-                z = idx_zero(0, ptr)
-                q = z - ptr
-                ptr = z + 1
-                r = 0
-                for _ in range(k):
-                    r = (r << 1) | bits_list[ptr]
-                    ptr += 1
-                u_out[i] = (q << k) | r
-        blocos_u.append(np.array(u_out, dtype=np.int32))
-
-    return blocos_u
-
-
-def _codificar_zero_run_rle(u_flat: np.ndarray) -> np.ndarray:
-    """
-    Codifica corridas consecutivas de zeros em pares (0, run - 1), com run <= 256,
-    preservando símbolos não-nulos (> 0) inalterados para descodificação unívoca.
-    """
-    u_list = u_flat.tolist()
-    n = len(u_list)
-    tokens = []
-    i = 0
-    while i < n:
-        if u_list[i] == 0:
-            run = 1
-            while i + run < n and u_list[i + run] == 0 and run < 256:
-                run += 1
-            tokens.append(0)
-            tokens.append(run - 1)
-            i += run
-        else:
-            tokens.append(u_list[i])
-            i += 1
-    return np.array(tokens, dtype=np.int32)
-
-
-def _descodificar_zero_run_rle(rle_seq: np.ndarray, total_pixels: int) -> np.ndarray:
-    """Reverte a codificação Zero-Run RLE devolvendo exatamente os total_pixels símbolos ZigZag."""
-    seq = rle_seq.tolist()
-    n = len(seq)
-    out = []
-    i = 0
-    while i < n:
-        val = seq[i]
-        if val == 0:
-            run = seq[i + 1] + 1
-            out.extend([0] * run)
-            i += 2
-        else:
-            out.append(val)
-            i += 1
-    if len(out) != total_pixels:
-        raise ValueError(f"Erro RLE: esperados {total_pixels} símbolos, obtidos {len(out)}.")
-    return np.array(out, dtype=np.int32)
-
-
-def _otimizar_ks_e_empacotar_blocos_1d(u_seq: np.ndarray, tam_bloco_1d: int) -> tuple[bytes, bytes]:
-    """Divide uma sequência 1D em blocos, escolhe o melhor k in [0..10] por bloco e empacota."""
-    n = len(u_seq)
-    blocos = []
-    ks = []
-    for start in range(0, n, tam_bloco_1d):
-        bloco = u_seq[start:start + tam_bloco_1d].astype(np.int64)
-        melhor_k = 0
-        melhor_bits = float("inf")
-        for k in range(11):
-            bits_k = int(np.sum((bloco >> k) + 1 + k))
-            if bits_k < melhor_bits:
-                melhor_bits = bits_k
-                melhor_k = k
-        blocos.append(bloco.astype(np.int32))
-        ks.append(melhor_k)
-
-    ks_arr = np.array(ks, dtype=np.uint8)
-    if len(ks) % 2 == 1:
-        ks_padded = np.append(ks_arr, np.uint8(0))
-    else:
-        ks_padded = ks_arr
-    ks_bytes = ((ks_padded[0::2] << 4) | ks_padded[1::2]).astype(np.uint8).tobytes()
-    stream = _empacotar_stream_golomb_rice(blocos, ks)
-    return ks_bytes, stream
-
-
-def codificar_plano_entropia(residuos: np.ndarray, modo_ent: str, tam_bloco: int = 32) -> bytes:
-    """Codifica a matriz 2D de resíduos num bloco binário autocontido com cabeçalho próprio."""
-    u_2d = mapear_zigzag(residuos)
-    H, W = u_2d.shape
-
-    if modo_ent == "LZ77":
-        bruto = u_2d.astype("<u2").tobytes()
-        comprimido = zlib.compress(bruto, level=6)
-        return struct.pack(">I", len(comprimido)) + comprimido
-
-    elif modo_ent == "GR_GLOBAL":
-        u_flat = u_2d.ravel().astype(np.int64)
-        melhor_k = 0
-        melhor_bits = float("inf")
-        for k in range(11):
-            bits_k = int(np.sum((u_flat >> k) + 1 + k))
-            if bits_k < melhor_bits:
-                melhor_bits = bits_k
-                melhor_k = k
-        stream = _empacotar_stream_golomb_rice([u_flat.astype(np.int32)], [melhor_k])
-        return struct.pack(">BI", melhor_k, len(stream)) + stream
-
-    elif modo_ent == "GR_BLOCOS":
-        blocos = []
-        ks = []
-        for y in range(0, H, tam_bloco):
-            for x in range(0, W, tam_bloco):
-                bloco = u_2d[y:y + tam_bloco, x:x + tam_bloco].ravel().astype(np.int64)
-                melhor_k = 0
-                melhor_bits = float("inf")
-                for k in range(11):
-                    bits_k = int(np.sum((bloco >> k) + 1 + k))
-                    if bits_k < melhor_bits:
-                        melhor_bits = bits_k
-                        melhor_k = k
-                blocos.append(bloco.astype(np.int32))
-                ks.append(melhor_k)
-
-        ks_arr = np.array(ks, dtype=np.uint8)
-        if len(ks) % 2 == 1:
-            ks_padded = np.append(ks_arr, np.uint8(0))
-        else:
-            ks_padded = ks_arr
-        ks_bytes = ((ks_padded[0::2] << 4) | ks_padded[1::2]).astype(np.uint8).tobytes()
-
-        stream = _empacotar_stream_golomb_rice(blocos, ks)
-        return struct.pack(">HHI", tam_bloco, len(ks_bytes), len(stream)) + ks_bytes + stream
-
-    elif modo_ent == "RLE_GR_BLOCOS":
-        rle_seq = _codificar_zero_run_rle(u_2d.ravel())
-        tam_bloco_1d = tam_bloco * tam_bloco
-        ks_bytes, stream = _otimizar_ks_e_empacotar_blocos_1d(rle_seq, tam_bloco_1d)
-        return (
-            struct.pack(">HIII", tam_bloco, len(rle_seq), len(ks_bytes), len(stream))
-            + ks_bytes
-            + stream
-        )
-
-    else:
-        raise ValueError(f"Modo entrópico desconhecido: {modo_ent}")
-
-
-def descodificar_plano_entropia(buf: bytes, offset: int, H: int, W: int, modo_ent: str) -> tuple[np.ndarray, int]:
-    """Descodifica um plano de resíduos a partir do buffer binário e devolve (residuos_2d, novo_offset)."""
-    if modo_ent == "LZ77":
-        (plen,) = struct.unpack_from(">I", buf, offset)
-        offset += 4
-        bruto = zlib.decompress(buf[offset:offset + plen])
-        offset += plen
-        u_2d = np.frombuffer(bruto, dtype="<u2").reshape((H, W))
-        return reverter_zigzag(u_2d), offset
-
-    elif modo_ent == "GR_GLOBAL":
-        k, plen = struct.unpack_from(">BI", buf, offset)
-        offset += 5
-        payload = buf[offset:offset + plen]
-        offset += plen
-        u_flat = _desempacotar_stream_golomb_rice(payload, [H * W], [k])[0]
-        return reverter_zigzag(u_flat.reshape((H, W))), offset
-
-    elif modo_ent == "GR_BLOCOS":
-        tam_bloco, klen, plen = struct.unpack_from(">HHI", buf, offset)
-        offset += 8
-        ks_bytes = np.frombuffer(buf[offset:offset + klen], dtype=np.uint8)
-        offset += klen
-        payload = buf[offset:offset + plen]
-        offset += plen
-
-        coords = []
-        tamanhos = []
-        for y in range(0, H, tam_bloco):
-            for x in range(0, W, tam_bloco):
-                bh = min(tam_bloco, H - y)
-                bw = min(tam_bloco, W - x)
-                coords.append((y, x, bh, bw))
-                tamanhos.append(bh * bw)
-
-        n_blocos = len(coords)
-        ks_unpacked = np.empty(klen * 2, dtype=np.uint8)
-        ks_unpacked[0::2] = (ks_bytes >> 4) & 0x0F
-        ks_unpacked[1::2] = ks_bytes & 0x0F
-        ks = ks_unpacked[:n_blocos].tolist()
-
-        blocos_u = _desempacotar_stream_golomb_rice(payload, tamanhos, ks)
-        u_2d = np.empty((H, W), dtype=np.int32)
-        for (y, x, bh, bw), u_blk in zip(coords, blocos_u):
-            u_2d[y:y + bh, x:x + bw] = u_blk.reshape((bh, bw))
-
-        return reverter_zigzag(u_2d), offset
-
-    elif modo_ent == "RLE_GR_BLOCOS":
-        tam_bloco, n_rle, klen, plen = struct.unpack_from(">HIII", buf, offset)
-        offset += 14
-        ks_bytes = np.frombuffer(buf[offset:offset + klen], dtype=np.uint8)
-        offset += klen
-        payload = buf[offset:offset + plen]
-        offset += plen
-
-        tam_bloco_1d = tam_bloco * tam_bloco
-        tamanhos = []
-        for start in range(0, n_rle, tam_bloco_1d):
-            tamanhos.append(min(tam_bloco_1d, n_rle - start))
-
-        n_blocos = len(tamanhos)
-        ks_unpacked = np.empty(klen * 2, dtype=np.uint8)
-        ks_unpacked[0::2] = (ks_bytes >> 4) & 0x0F
-        ks_unpacked[1::2] = ks_bytes & 0x0F
-        ks = ks_unpacked[:n_blocos].tolist()
-
-        blocos_rle = _desempacotar_stream_golomb_rice(payload, tamanhos, ks)
-        rle_seq = np.concatenate(blocos_rle) if blocos_rle else np.array([], dtype=np.int32)
-        u_flat = _descodificar_zero_run_rle(rle_seq, H * W)
-        return reverter_zigzag(u_flat.reshape((H, W))), offset
-
-    else:
-        raise ValueError(f"Modo entrópico desconhecido: {modo_ent}")
-
-
-# ==============================================================================
-# 4. GOLOMB-RICE ADAPTATIVO CAUSAL PÍXEL A PÍXEL (CONTEXT-ADAPTIVE GR - P4)
-# ==============================================================================
-def codificar_plano_contexto_gr(plano: np.ndarray, modo_preditor: str) -> bytes:
-    """
-    Codifica um plano 2D com Context-Adaptive Golomb-Rice causal píxel a píxel:
-      - 4 contextos de atividade local baseados em grad = dh + dv (<=8, <=24, <=64, >64).
-      - Parâmetro k escolhido antes de cada píxel pela média causal A[c]/N[c] (N * 2^k >= A).
-      - Esquecimento exponencial (halving) a cada N_reset = 64 amostras no contexto.
-      - Zero overhead de parâmetros k no ficheiro comprimido.
-    """
-    H, W_dim = plano.shape
-    pad = _construir_pad_causal(plano)
-    dh, dv = _calcular_gradientes_causais(pad, H, W_dim)
-    grad = dh + dv
-    ctx_map = np.where(grad <= 8, 0, np.where(grad <= 24, 1, np.where(grad <= 64, 2, 3)))
-
-    res = predizer_plano_encode(plano, modo_preditor)
-    u_arr = mapear_zigzag(res)
-
-    res_list = res.ravel().tolist()
-    ctx_list = ctx_map.ravel().tolist()
-    n_pix = len(res_list)
-    k_list = [0] * n_pix
-
-    A0, A1, A2, A3 = 2, 4, 8, 16
-    N0, N1, N2, N3 = 1, 1, 1, 1
-
-    for i in range(n_pix):
-        ctx = ctx_list[i]
-        e = res_list[i]
-        ae = -e if e < 0 else e
-        if ctx == 0:
-            k = 0
-            while (N0 << k) < A0 and k < 10:
-                k += 1
-            k_list[i] = k
-            A0 += ae
-            N0 += 1
-            if N0 >= 64:
-                A0 >>= 1
-                N0 >>= 1
-        elif ctx == 1:
-            k = 0
-            while (N1 << k) < A1 and k < 10:
-                k += 1
-            k_list[i] = k
-            A1 += ae
-            N1 += 1
-            if N1 >= 64:
-                A1 >>= 1
-                N1 >>= 1
-        elif ctx == 2:
-            k = 0
-            while (N2 << k) < A2 and k < 10:
-                k += 1
-            k_list[i] = k
-            A2 += ae
-            N2 += 1
-            if N2 >= 64:
-                A2 >>= 1
-                N2 >>= 1
-        else:
-            k = 0
-            while (N3 << k) < A3 and k < 10:
-                k += 1
-            k_list[i] = k
-            A3 += ae
-            N3 += 1
-            if N3 >= 64:
-                A3 >>= 1
-                N3 >>= 1
-
-    stream = _empacotar_stream_golomb_rice_pixelwise(u_arr.ravel(), np.array(k_list, dtype=np.int32))
-    return struct.pack(">I", len(stream)) + stream
-
-
-def descodificar_plano_contexto_gr(
-    buf: bytes, offset: int, H: int, W_dim: int, modo_preditor: str
-) -> tuple[np.ndarray, int]:
-    """Descodifica e reconstrói exatamente um plano 2D codificado com Context-Adaptive GR causal."""
-    (plen,) = struct.unpack_from(">I", buf, offset)
-    offset += 4
-    payload = buf[offset:offset + plen]
-    offset += plen
-
-    bits_list = np.unpackbits(np.frombuffer(payload, dtype=np.uint8)).tolist()
-    idx_zero = bits_list.index
-    ptr = 0
-
-    A = [2, 4, 8, 16]
-    N_cnt = [1, 1, 1, 1]
-
-    plano_out = np.zeros((H, W_dim), dtype=np.int32)
-    prev_row = [0] * (W_dim + 3)
-    prev2_row = [0] * (W_dim + 3)
-    rnd = round
-
-    for y in range(H):
-        cur_row = [0] * (W_dim + 3)
-        for x in range(W_dim):
-            w = cur_row[x + 1]
-            ww = cur_row[x]
-            n = prev_row[x + 2]
-            nw = prev_row[x + 1]
-            ne = prev_row[x + 3]
-            nn = prev2_row[x + 2]
-            nne = prev2_row[x + 3]
-
-            t1 = w - ww
-            t2 = n - nw
-            t3 = ne - n
-            dh = (-t1 if t1 < 0 else t1) + (-t2 if t2 < 0 else t2) + (-t3 if t3 < 0 else t3)
-
-            t4 = w - nw
-            t5 = n - nn
-            t6 = ne - nne
-            dv = (-t4 if t4 < 0 else t4) + (-t5 if t5 < 0 else t5) + (-t6 if t6 < 0 else t6)
-
-            grad = dh + dv
-            c = 0 if grad <= 8 else (1 if grad <= 24 else (2 if grad <= 64 else 3))
-
-            ac = A[c]
-            nc = N_cnt[c]
-            k = 0
-            while (nc << k) < ac and k < 10:
-                k += 1
-
-            z = idx_zero(0, ptr)
-            q = z - ptr
-            ptr = z + 1
-            if k == 0:
+            if k > 0:
+                while nbits < k:
+                    if pos >= length:
+                        raise EOFError("Fim inesperado ao ler resto Golomb-Rice.")
+                    acc = (acc << 8) | data[pos]
+                    pos += 1
+                    nbits += 8
+                nbits -= k
+                rem = (acc >> nbits) & ((1 << k) - 1)
+                u = (q << k) | rem
+            else:
                 u = q
-            else:
-                r = 0
-                for _ in range(k):
-                    r = (r << 1) | bits_list[ptr]
-                    ptr += 1
-                u = (q << k) | r
 
-            e = (u >> 1) if (u & 1) == 0 else -((u + 1) >> 1)
-
-            if modo_preditor == "NONE":
-                pred = 0
-            elif modo_preditor == "SUB":
-                pred = w
-            elif modo_preditor == "UP":
-                pred = n
-            elif modo_preditor == "AVERAGE":
-                pred = (w + n) >> 1
-            elif modo_preditor == "PAETH":
-                p = w + n - nw
-                d1 = p - w
-                pa = -d1 if d1 < 0 else d1
-                d2 = p - n
-                pb = -d2 if d2 < 0 else d2
-                d3 = p - nw
-                pc = -d3 if d3 < 0 else d3
-                pred = w if (pa <= pb and pa <= pc) else (n if pb <= pc else nw)
-            elif modo_preditor == "MED":
-                mx = w if w >= n else n
-                mn = w if w <= n else n
-                pred = mn if nw >= mx else (mx if nw <= mn else (w + n - nw))
-            elif modo_preditor == "GAP":
-                diff = dv - dh
-                if diff > 80:
-                    pred = w
-                elif diff < -80:
-                    pred = n
-                else:
-                    pf = (w + n) * 0.5 + (ne - nw) * 0.25
-                    if diff > 32:
-                        pf = (pf + w) * 0.5
-                    elif diff > 8:
-                        pf = (3.0 * pf + w) * 0.25
-                    elif diff < -32:
-                        pf = (pf + n) * 0.5
-                    elif diff < -8:
-                        pf = (3.0 * pf + n) * 0.25
-                    pred = rnd(pf)
-            else:
-                raise ValueError(f"Modo de preditor desconhecido: {modo_preditor}")
-
-            val = pred + e
-            cur_row[x + 2] = val
-
-            A[c] += (-e if e < 0 else e)
-            N_cnt[c] += 1
-            if N_cnt[c] >= 64:
-                A[c] >>= 1
-                N_cnt[c] >>= 1
-
-        cur_row[2 + W_dim] = cur_row[1 + W_dim]
-        plano_out[y] = cur_row[2:2 + W_dim]
-        prev2_row = prev_row
-        prev_row = cur_row
-
-    return plano_out, offset
+        self.acc = acc & ((1 << nbits) - 1) if nbits else 0
+        self.nbits = nbits
+        self.pos = pos
+        return u
 
 
 # ==============================================================================
-# 5. API PRINCIPAL DO CODEC: ARRAY <-> BYTES BINÁRIOS (.TICODEC) & FICHEIROS
+# 2. Transformadas de cor reversíveis em aritmética inteira exata
 # ==============================================================================
-def comprimir_array_para_bytes(
+
+def limites_canal(transformada: str, canal: int) -> tuple[int, int]:
+    if transformada == "RGB":
+        return 0, 255
+    if transformada == "SG":
+        return (0, 255) if canal == 1 else (-255, 255)
+    if transformada == "RCT":
+        return (0, 255) if canal == 0 else (-255, 255)
+    raise ValueError(f"Transformada desconhecida: {transformada}")
+
+
+def bits_escape_canal(transformada: str, canal: int) -> int:
+    lo, hi = limites_canal(transformada, canal)
+    max_r = hi - lo
+    return (2 * max_r).bit_length()
+
+
+def aplicar_transformada(img: np.ndarray, transformada: str) -> np.ndarray:
+    x = img.astype(np.int32)
+    c = x.shape[2]
+    if c == 1 or transformada == "RGB":
+        return x
+    if c != 3:
+        raise ValueError(f"Transformada '{transformada}' requer 3 canais RGB (recebeu {c}).")
+    r, g, b = x[:, :, 0], x[:, :, 1], x[:, :, 2]
+    out = np.empty_like(x, dtype=np.int32)
+    if transformada == "SG":
+        out[:, :, 0] = r - g
+        out[:, :, 1] = g
+        out[:, :, 2] = b - g
+    elif transformada == "RCT":
+        out[:, :, 0] = (r + (g << 1) + b) >> 2
+        out[:, :, 1] = b - g
+        out[:, :, 2] = r - g
+    else:
+        raise ValueError(f"Transformada desconhecida: {transformada}")
+    return out
+
+
+def reverter_transformada(planos: np.ndarray, transformada: str) -> np.ndarray:
+    c = planos.shape[2]
+    if c == 1 or transformada == "RGB":
+        if planos.min() < 0 or planos.max() > 255:
+            raise ValueError(
+                f"Reconstrução RGB fora de [0, 255]: min={int(planos.min())}, max={int(planos.max())}"
+            )
+        return planos.astype(np.uint8)
+
+    c0 = planos[:, :, 0].astype(np.int32)
+    c1 = planos[:, :, 1].astype(np.int32)
+    c2 = planos[:, :, 2].astype(np.int32)
+    out = np.empty(planos.shape, dtype=np.int32)
+    if transformada == "SG":
+        g = c1
+        out[:, :, 0] = c0 + g
+        out[:, :, 1] = g
+        out[:, :, 2] = c2 + g
+    elif transformada == "RCT":
+        y, cb, cr = c0, c1, c2
+        g = y - ((cb + cr) >> 2)
+        out[:, :, 0] = cr + g
+        out[:, :, 1] = g
+        out[:, :, 2] = cb + g
+    else:
+        raise ValueError(f"Transformada desconhecida: {transformada}")
+
+    if out.min() < 0 or out.max() > 255:
+        raise ValueError(
+            f"Reconstrução fora de [0, 255]: min={int(out.min())}, max={int(out.max())}"
+        )
+    return out.astype(np.uint8)
+
+
+# ==============================================================================
+# 3. Preditores espaciais causais 2D
+# ==============================================================================
+
+def prever_plano_vetorizado(plane: np.ndarray, preditor: str, lo: int, hi: int) -> np.ndarray:
+    h, w = plane.shape
+    p = np.zeros((h, w), dtype=np.int32)
+    if w > 1:
+        p[0, 1:] = plane[0, :-1]
+    if h > 1:
+        p[1:, 0] = plane[:-1, 0]
+    if h <= 1 or w <= 1:
+        return p
+
+    a = plane[1:, :-1]   # W
+    b = plane[:-1, 1:]   # N
+    c = plane[:-1, :-1]  # NW
+
+    if preditor == "SUB":
+        pred = a
+    elif preditor == "AVERAGE":
+        pred = (a + b) >> 1
+    elif preditor == "PAETH":
+        p0 = a + b - c
+        da = np.abs(p0 - a)
+        db = np.abs(p0 - b)
+        dc = np.abs(p0 - c)
+        pred = np.where((da <= db) & (da <= dc), a, np.where(db <= dc, b, c))
+    elif preditor == "MED":
+        mn = np.minimum(a, b)
+        mx = np.maximum(a, b)
+        pred = np.where(c >= mx, mn, np.where(c <= mn, mx, a + b - c))
+    elif preditor == "GAP":
+        ne = np.empty_like(a)
+        if w > 2:
+            ne[:, :-1] = plane[:-1, 2:]
+        ne[:, -1] = b[:, -1]
+
+        ww = np.empty_like(a)
+        ww[:, 0] = a[:, 0]
+        if w > 2:
+            ww[:, 1:] = plane[1:, :-2]
+
+        nn = np.empty_like(a)
+        nn[0, :] = b[0, :]
+        if h > 2:
+            nn[1:, :] = plane[:-2, 1:]
+
+        nne = np.empty_like(a)
+        nne[0, :] = ne[0, :]
+        if h > 2:
+            if w > 2:
+                nne[1:, :-1] = plane[:-2, 2:]
+            nne[1:, -1] = nn[1:, -1]
+
+        dh = np.abs(a - ww) + np.abs(b - c) + np.abs(ne - b)
+        dv = np.abs(a - c) + np.abs(b - nn) + np.abs(ne - nne)
+        diff = dv - dh
+        base = ((a + b) >> 1) + ((ne - c) >> 2)
+        pred = np.where(
+            diff > 80, a,
+            np.where(
+                diff < -80, b,
+                np.where(
+                    diff > 32, (base + a) >> 1,
+                    np.where(
+                        diff > 8, (3 * base + a) >> 2,
+                        np.where(
+                            diff < -32, (base + b) >> 1,
+                            np.where(diff < -8, (3 * base + b) >> 2, base),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        pred = np.clip(pred, lo, hi)
+    else:
+        raise ValueError(f"Preditor desconhecido: {preditor}")
+
+    p[1:, 1:] = pred
+    return p
+
+
+def _prever_pixel_escalar(
+    plane: list[int],
+    y: int,
+    x: int,
+    w: int,
+    pred_id: int,
+    lo: int,
+    hi: int,
+) -> int:
+    if y == 0:
+        return 0 if x == 0 else plane[x - 1]
+    idx = y * w + x
+    if x == 0:
+        return plane[idx - w]
+
+    a = plane[idx - 1]      # W
+    b = plane[idx - w]      # N
+    if pred_id == 4:        # SUB
+        return a
+    if pred_id == 1:        # AVERAGE
+        return (a + b) >> 1
+
+    c = plane[idx - w - 1]  # NW
+    if pred_id == 2:        # MED
+        mn, mx = (a, b) if a < b else (b, a)
+        if c >= mx:
+            return mn
+        if c <= mn:
+            return mx
+        return a + b - c
+
+    if pred_id == 3:        # PAETH
+        p0 = a + b - c
+        da = abs(p0 - a)
+        db = abs(p0 - b)
+        dc = abs(p0 - c)
+        if da <= db and da <= dc:
+            return a
+        if db <= dc:
+            return b
+        return c
+
+    # pred_id == 0 -> GAP (7 píxeis causais, CALIC)
+    ne = plane[idx - w + 1] if x + 1 < w else b
+    ww = plane[idx - 2] if x >= 2 else a
+    nn = plane[idx - (w << 1)] if y >= 2 else b
+    if y >= 2:
+        nne = plane[idx - (w << 1) + 1] if x + 1 < w else nn
+    else:
+        nne = ne
+
+    dh = abs(a - ww) + abs(b - c) + abs(ne - b)
+    dv = abs(a - c) + abs(b - nn) + abs(ne - nne)
+    diff = dv - dh
+
+    if diff > 80:
+        p = a
+    elif diff < -80:
+        p = b
+    else:
+        p = ((a + b) >> 1) + ((ne - c) >> 2)
+        if diff > 32:
+            p = (p + a) >> 1
+        elif diff > 8:
+            p = (3 * p + a) >> 2
+        elif diff < -32:
+            p = (p + b) >> 1
+        elif diff < -8:
+            p = (3 * p + b) >> 2
+
+    if p < lo:
+        return lo
+    if p > hi:
+        return hi
+    return p
+
+
+# ==============================================================================
+# 4. Codificação / Descodificação ZigZag + Golomb-Rice
+# ==============================================================================
+
+def _zigzag_vetorizado(res: np.ndarray) -> np.ndarray:
+    return np.where(res >= 0, res << 1, ((-res) << 1) - 1).astype(np.int32)
+
+
+def _melhor_k_vetorizado(u: np.ndarray, nbits_esc: int) -> int:
+    if u.size == 0:
+        return 0
+    melhor_k = 0
+    melhor_bits: Optional[int] = None
+    esc_cost = ESCAPE_Q + nbits_esc
+    for k in range(K_MAX + 1):
+        q = u >> k
+        cost_normal = q + 1 + k
+        bits = int(np.where(q < ESCAPE_Q, cost_normal, esc_cost).sum())
+        if melhor_bits is None or bits < melhor_bits:
+            melhor_bits = bits
+            melhor_k = k
+    return melhor_k
+
+
+def _escrever_simbolos_gr(bw: BitWriter, u_list: list[int], k: int, nbits_esc: int) -> None:
+    acc = bw.acc
+    nbits = bw.nbits
+    buf_append = bw.buf.append
+    mask_k = (1 << k) - 1
+    esc_bits = (1 << ESCAPE_Q) - 1
+    esc_q = ESCAPE_Q
+
+    for u in u_list:
+        q = u >> k
+        if q < esc_q:
+            if q > 0:
+                acc = (acc << (q + 1)) | (((1 << q) - 1) << 1)
+                nbits += q + 1
+            else:
+                acc <<= 1
+                nbits += 1
+            if k > 0:
+                acc = (acc << k) | (u & mask_k)
+                nbits += k
+        else:
+            acc = (acc << esc_q) | esc_bits
+            nbits += esc_q
+            acc = (acc << nbits_esc) | u
+            nbits += nbits_esc
+
+        while nbits >= 8:
+            nbits -= 8
+            buf_append((acc >> nbits) & 0xFF)
+            acc &= (1 << nbits) - 1 if nbits else 0
+
+    bw.acc = acc
+    bw.nbits = nbits
+
+
+def _escrever_simbolo_gr_inline(
+    acc: int,
+    nbits: int,
+    buf_append,
+    u: int,
+    k: int,
+    nbits_esc: int,
+) -> tuple[int, int]:
+    q = u >> k if k > 0 else u
+    if q < ESCAPE_Q:
+        if q > 0:
+            acc = (acc << (q + 1)) | (((1 << q) - 1) << 1)
+            nbits += q + 1
+        else:
+            acc <<= 1
+            nbits += 1
+        if k > 0:
+            acc = (acc << k) | (u & ((1 << k) - 1))
+            nbits += k
+    else:
+        acc = (acc << ESCAPE_Q) | ((1 << ESCAPE_Q) - 1)
+        nbits += ESCAPE_Q
+        acc = (acc << nbits_esc) | u
+        nbits += nbits_esc
+
+    while nbits >= 8:
+        nbits -= 8
+        buf_append((acc >> nbits) & 0xFF)
+        acc &= (1 << nbits) - 1 if nbits else 0
+
+    return acc, nbits
+
+
+# ==============================================================================
+# 5. Codificação / Descodificação TIC3
+# ==============================================================================
+
+def _normalizar_array_imagem(img: np.ndarray) -> np.ndarray:
+    """Garante array uint8 contíguo com shape (H, W, C) e C em {1, 3}."""
+    arr = np.asarray(img)
+    if arr.dtype != np.uint8:
+        raise ValueError(f"Apenas imagens uint8 (8-bit) são suportadas (recebeu {arr.dtype}).")
+    if arr.ndim == 2:
+        arr = arr[:, :, None]
+    elif arr.ndim != 3 or arr.shape[2] not in (1, 3):
+        raise ValueError(f"Shape de imagem não suportado: {arr.shape}. Esperado (H, W), (H, W, 1) ou (H, W, 3).")
+
+    h, w, _ = arr.shape
+    if h <= 0 or w <= 0 or h > 65535 or w > 65535:
+        raise ValueError(f"Dimensões fora do limite uint16 do cabeçalho TIC3 (1..65535): ({h}, {w}).")
+    return np.ascontiguousarray(arr)
+
+
+def inspecionar_cabecalho_tic3(data: bytes) -> dict:
+    """Lê e valida os 13 bytes do cabeçalho TIC3 sem descodificar os píxeis."""
+    if len(data) < TIC3_HEADER_SIZE:
+        raise ValueError("Dados TIC3 truncados (inferiores a 13 bytes).")
+
+    magic, version, h, w, c, color_id, pred_id, ent_id = struct.unpack(
+        TIC3_HEADER_FMT, data[:TIC3_HEADER_SIZE]
+    )
+    if magic != TIC3_MAGIC or version != TIC3_VERSION:
+        raise ValueError(
+            f"Cabeçalho TIC3 inválido: magic={magic!r}, versão={version} "
+            f"(esperado b'TIC3', versão 3)."
+        )
+    if h == 0 or w == 0 or c not in (1, 3):
+        raise ValueError(f"Dimensões/canais inválidos no cabeçalho TIC3: ({h}, {w}, {c}).")
+    if color_id >= len(TRANSFORMADAS):
+        raise ValueError(f"ID de transformada inválido no cabeçalho TIC3: {color_id}.")
+    if pred_id >= len(PREDITORES):
+        raise ValueError(f"ID de preditor inválido no cabeçalho TIC3: {pred_id}.")
+    if ent_id >= len(CODIFICADORES):
+        raise ValueError(f"ID de codificador inválido no cabeçalho TIC3: {ent_id}.")
+
+    transformada = TRANSFORMADAS[color_id]
+    preditor = PREDITORES[pred_id]
+    codificador = CODIFICADORES[ent_id]
+    return {
+        "versao": version,
+        "altura": h,
+        "largura": w,
+        "canais": c,
+        "transformada": transformada,
+        "preditor": preditor,
+        "codificador": codificador,
+        "combo": f"{transformada}+{preditor}+{codificador}",
+    }
+
+
+def codificar_tic3(
     img: np.ndarray,
-    modo_preditor: str = "GAP",
-    modo_entropia: str = "GR_CONTEXTO",
-    tam_bloco: int = 32,
-) -> bytes:
-    """Comprime uma imagem numpy uint8 por planos de cor independentes para um bitstream (.ticodec)."""
-    planos = separar_planos_cor(img)
-    H, W = planos[0].shape
-    C = len(planos)
+    transformada: str = "RCT",
+    preditor: str = "AVERAGE",
+    codificador: str = "GR_BLOCOS",
+    tam_bloco: int = TAMANHO_BLOCO,
+) -> tuple[bytes, int, int]:
+    """
+    Codifica imagem uint8 (H, W) ou (H, W, C) em bitstream TIC3.
+    Devolve (bytes_tic3, bytes_auxiliares, bits_padding).
 
-    # Cabeçalho de 12 bytes: MAGIC(4) + VERSION(1) + H(2) + W(2) + C(1) + PRED(1) + ENT(1)
+    GR_BLOCOS       escreve símbolos em ordem raster (causal para o GAP).
+    GR_CONTEXTO     usa limiar 0.75·μ (4*N*2^k < 3*A), P4 original.
+    GR_CONTEXTO_OPT usa limiar 0.50·μ (2*N*2^k < 1*A), P4 otimizada.
+    """
+    if transformada not in COLOR_ID:
+        raise ValueError(f"Transformada inválida: '{transformada}'. Opções: {TRANSFORMADAS}")
+    if preditor not in PRED_ID:
+        raise ValueError(f"Preditor inválido: '{preditor}'. Opções: {PREDITORES}")
+    if codificador not in ENT_ID:
+        raise ValueError(f"Codificador inválido: '{codificador}'. Opções: {CODIFICADORES}")
+    if not (1 <= tam_bloco <= 255):
+        raise ValueError(f"Tamanho de bloco deve estar em [1, 255] (recebeu {tam_bloco}).")
+
+    img_norm = _normalizar_array_imagem(img)
+    h, w, c = img_norm.shape
+
     header = struct.pack(
-        ">4sBHHBBB",
-        MAGIC_BYTES,
-        VERSION,
-        H,
-        W,
-        C,
-        MODOS_PRED[modo_preditor],
-        MODOS_ENT[modo_entropia],
+        TIC3_HEADER_FMT,
+        TIC3_MAGIC,
+        TIC3_VERSION,
+        h,
+        w,
+        c,
+        COLOR_ID[transformada],
+        PRED_ID[preditor],
+        ENT_ID[codificador],
     )
 
-    partes = [header]
-    for p in planos:
-        if modo_entropia == "GR_CONTEXTO":
-            partes.append(codificar_plano_contexto_gr(p, modo_preditor))
-        else:
-            res = predizer_plano_encode(p, modo_preditor)
-            partes.append(codificar_plano_entropia(res, modo_entropia, tam_bloco))
+    planos = aplicar_transformada(img_norm, transformada)
+    bw = BitWriter()
+    bits_auxiliares = 0
 
-    return b"".join(partes)
+    if codificador == "GR_BLOCOS":
+        bw.write_bits(tam_bloco, 8)
+        bits_auxiliares += 8
+
+    for ch in range(c):
+        lo, hi = limites_canal(transformada, ch)
+        nbits_esc = bits_escape_canal(transformada, ch)
+        plane = planos[:, :, ch]
+        pred = prever_plano_vetorizado(plane, preditor, lo, hi)
+        res = plane - pred
+        u_arr = _zigzag_vetorizado(res)
+
+        if codificador == "GR_GLOBAL":
+            k_opt = _melhor_k_vetorizado(u_arr, nbits_esc)
+            bw.write_bits(k_opt, 8)
+            bits_auxiliares += 8
+            _escrever_simbolos_gr(bw, u_arr.ravel().tolist(), k_opt, nbits_esc)
+
+        elif codificador == "GR_BLOCOS":
+            nby = (h + tam_bloco - 1) // tam_bloco
+            nbx = (w + tam_bloco - 1) // tam_bloco
+            k_table: list[int] = []
+            for by in range(nby):
+                y0 = by * tam_bloco
+                y1 = min(y0 + tam_bloco, h)
+                for bx in range(nbx):
+                    x0 = bx * tam_bloco
+                    x1 = min(x0 + tam_bloco, w)
+                    k_table.append(_melhor_k_vetorizado(u_arr[y0:y1, x0:x1], nbits_esc))
+
+            for k_blk in k_table:
+                bw.write_bits(k_blk, 4)
+            bits_auxiliares += 4 * len(k_table)
+
+            acc, nbits, buf_append = bw.acc, bw.nbits, bw.buf.append
+            u_rows = u_arr.tolist()
+            for y in range(h):
+                row_u = u_rows[y]
+                row_base = (y // tam_bloco) * nbx
+                for x in range(w):
+                    k_blk = k_table[row_base + (x // tam_bloco)]
+                    acc, nbits = _escrever_simbolo_gr_inline(
+                        acc, nbits, buf_append, row_u[x], k_blk, nbits_esc
+                    )
+            bw.acc, bw.nbits = acc, nbits
+
+        elif codificador in ("GR_CONTEXTO", "GR_CONTEXTO_OPT"):
+            regra_opt = codificador == "GR_CONTEXTO_OPT"
+            a_ctx = [2, 8, 24, 64]
+            n_ctx = [1, 1, 1, 1]
+            res_abs = np.abs(res).tolist()
+            u_rows = u_arr.tolist()
+            acc, nbits, buf_append = bw.acc, bw.nbits, bw.buf.append
+
+            for y in range(h):
+                row_u = u_rows[y]
+                row_abs = res_abs[y]
+                prev_abs = res_abs[y - 1] if y > 0 else None
+                for x in range(w):
+                    rw = row_abs[x - 1] if x > 0 else 0
+                    if prev_abs is not None:
+                        rn = prev_abs[x]
+                        rnw = prev_abs[x - 1] if x > 0 else 0
+                    else:
+                        rn = 0
+                        rnw = 0
+                    act = rw + rn + rnw
+                    if act == 0:
+                        ctx = 0
+                    elif act <= 12:
+                        ctx = 1
+                    elif act <= 48:
+                        ctx = 2
+                    else:
+                        ctx = 3
+
+                    k = 0
+                    if regra_opt:
+                        lhs = n_ctx[ctx] << 1
+                        rhs = a_ctx[ctx]
+                    else:
+                        lhs = n_ctx[ctx] << 2
+                        rhs = 3 * a_ctx[ctx]
+                    while (lhs << k) < rhs and k < K_MAX:
+                        k += 1
+
+                    u = row_u[x]
+                    acc, nbits = _escrever_simbolo_gr_inline(
+                        acc, nbits, buf_append, u, k, nbits_esc
+                    )
+
+                    a_ctx[ctx] += u
+                    n_ctx[ctx] += 1
+                    if n_ctx[ctx] >= CTX_RESET:
+                        a_ctx[ctx] >>= 1
+                        n_ctx[ctx] >>= 1
+
+            bw.acc, bw.nbits = acc, nbits
+
+    pad_bits = bw.align_to_byte()
+    bytes_tic3 = header + bytes(bw.buf)
+    bytes_auxiliares = (bits_auxiliares + 7) // 8
+    return bytes_tic3, bytes_auxiliares, pad_bits
+
+
+def descodificar_tic3(data: bytes) -> np.ndarray:
+    """Descodifica um bitstream TIC3 e devolve array uint8 com shape (H, W, C)."""
+    info = inspecionar_cabecalho_tic3(data)
+    h = info["altura"]
+    w = info["largura"]
+    c = info["canais"]
+    transformada = info["transformada"]
+    preditor = info["preditor"]
+    codificador = info["codificador"]
+    pred_id = PRED_ID[preditor]
+
+    br = BitReader(data, offset=TIC3_HEADER_SIZE)
+    if codificador == "GR_BLOCOS":
+        blk_size = br.read_bits(8)
+        if blk_size == 0:
+            raise ValueError("Tamanho de bloco inválido (0) no bitstream TIC3.")
+    else:
+        blk_size = TAMANHO_BLOCO
+
+    planos_rec = np.empty((h, w, c), dtype=np.int32)
+    total_px = h * w
+
+    for ch in range(c):
+        lo, hi = limites_canal(transformada, ch)
+        nbits_esc = bits_escape_canal(transformada, ch)
+        plane = [0] * total_px
+        read_gr = br.read_gr
+
+        if codificador == "GR_GLOBAL":
+            k_opt = br.read_bits(8)
+            for y in range(h):
+                base_idx = y * w
+                for x in range(w):
+                    p = _prever_pixel_escalar(plane, y, x, w, pred_id, lo, hi)
+                    u = read_gr(k_opt, nbits_esc)
+                    r = (u >> 1) if (u & 1) == 0 else -((u + 1) >> 1)
+                    plane[base_idx + x] = p + r
+
+        elif codificador == "GR_BLOCOS":
+            nby = (h + blk_size - 1) // blk_size
+            nbx = (w + blk_size - 1) // blk_size
+            k_table = [br.read_bits(4) for _ in range(nby * nbx)]
+            for y in range(h):
+                base_idx = y * w
+                row_base = (y // blk_size) * nbx
+                for x in range(w):
+                    k_blk = k_table[row_base + (x // blk_size)]
+                    p = _prever_pixel_escalar(plane, y, x, w, pred_id, lo, hi)
+                    u = read_gr(k_blk, nbits_esc)
+                    r = (u >> 1) if (u & 1) == 0 else -((u + 1) >> 1)
+                    plane[base_idx + x] = p + r
+
+        elif codificador in ("GR_CONTEXTO", "GR_CONTEXTO_OPT"):
+            regra_opt = codificador == "GR_CONTEXTO_OPT"
+            a_ctx = [2, 8, 24, 64]
+            n_ctx = [1, 1, 1, 1]
+            res_abs = [0] * total_px
+            for y in range(h):
+                base_idx = y * w
+                prev_row = base_idx - w if y > 0 else -1
+                for x in range(w):
+                    idx = base_idx + x
+                    rw = res_abs[idx - 1] if x > 0 else 0
+                    if prev_row >= 0:
+                        rn = res_abs[prev_row + x]
+                        rnw = res_abs[prev_row + x - 1] if x > 0 else 0
+                    else:
+                        rn = 0
+                        rnw = 0
+                    act = rw + rn + rnw
+                    if act == 0:
+                        ctx = 0
+                    elif act <= 12:
+                        ctx = 1
+                    elif act <= 48:
+                        ctx = 2
+                    else:
+                        ctx = 3
+
+                    k = 0
+                    if regra_opt:
+                        lhs = n_ctx[ctx] << 1
+                        rhs = a_ctx[ctx]
+                    else:
+                        lhs = n_ctx[ctx] << 2
+                        rhs = 3 * a_ctx[ctx]
+                    while (lhs << k) < rhs and k < K_MAX:
+                        k += 1
+
+                    p = _prever_pixel_escalar(plane, y, x, w, pred_id, lo, hi)
+                    u = read_gr(k, nbits_esc)
+                    r = (u >> 1) if (u & 1) == 0 else -((u + 1) >> 1)
+                    plane[idx] = p + r
+                    res_abs[idx] = r if r >= 0 else -r
+
+                    a_ctx[ctx] += u
+                    n_ctx[ctx] += 1
+                    if n_ctx[ctx] >= CTX_RESET:
+                        a_ctx[ctx] >>= 1
+                        n_ctx[ctx] >>= 1
+
+        planos_rec[:, :, ch] = np.array(plane, dtype=np.int32).reshape((h, w))
+
+    return reverter_transformada(planos_rec, transformada)
+
+
+# ==============================================================================
+# 6. API Principal: Array <-> Bytes (.ticodec) e Ficheiros (Ponto 10)
+# ==============================================================================
+
+def comprimir_array_para_bytes(
+    img: np.ndarray,
+    transformada: str = "RCT",
+    preditor: str = "AVERAGE",
+    codificador: str = "GR_BLOCOS",
+    tam_bloco: int = TAMANHO_BLOCO,
+) -> bytes:
+    """Atalho que comprime um array numpy uint8 para bytes TIC3."""
+    bitstream, _, _ = codificar_tic3(img, transformada, preditor, codificador, tam_bloco)
+    return bitstream
 
 
 def descomprimir_bytes_para_array(buf: bytes) -> np.ndarray:
-    """Descomprime um bitstream binário (.ticodec) de volta para o array numpy uint8 exato."""
-    magic, version, H, W, C, p_id, e_id = struct.unpack_from(">4sBHHBBB", buf, 0)
-    if magic != MAGIC_BYTES:
-        raise ValueError("Ficheiro inválido: assinatura mágica 'TIC2' ausente.")
-    if version != VERSION:
-        raise ValueError(f"Versão de formato não suportada: {version}")
+    """Descomprime bytes TIC3 devolvendo (H, W) para cinzentos ou (H, W, 3) para RGB."""
+    img_rec = descodificar_tic3(buf)
+    if img_rec.shape[2] == 1:
+        return img_rec[:, :, 0]
+    return img_rec
 
-    modo_preditor = MODOS_PRED_INV[p_id]
-    modo_entropia = MODOS_ENT_INV[e_id]
 
-    offset = 12
-    planos_rec = []
-    for _ in range(C):
-        if modo_entropia == "GR_CONTEXTO":
-            plano, offset = descodificar_plano_contexto_gr(buf, offset, H, W, modo_preditor)
+def ler_imagem_para_tic3(caminho: str | Path) -> np.ndarray:
+    """Lê uma imagem com Pillow e normaliza para uint8 (H, W, 1) ou (H, W, 3)."""
+    with Image.open(caminho) as im:
+        if im.mode == "L":
+            arr = np.asarray(im, dtype=np.uint8)[:, :, None]
+        elif im.mode == "RGB":
+            arr = np.asarray(im, dtype=np.uint8)
         else:
-            res, offset = descodificar_plano_entropia(buf, offset, H, W, modo_entropia)
-            plano = reconstruir_plano_decode(res, modo_preditor)
-        planos_rec.append(plano)
+            print(
+                f"[AVISO] '{caminho}' tem modo '{im.mode}'; convertido para 'RGB' (8-bit).",
+                file=sys.stderr,
+            )
+            arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    return _normalizar_array_imagem(arr)
 
-    return juntar_planos_cor(planos_rec)
 
+def encode(
+    filename_input: str | Path,
+    filename_output: str | Path,
+    pipeline: str = DEFAULT_PIPELINE,
+    *,
+    transformada: Optional[str] = None,
+    preditor: Optional[str] = None,
+    codificador: Optional[str] = None,
+    tam_bloco: int = TAMANHO_BLOCO,
+) -> dict:
+    """
+    API de compressão de ficheiro (Ponto 10a do enunciado).
+    Por omissão usa a pipeline vencedora RCT+AVERAGE+GR_BLOCOS (32×32).
+    """
+    overrides = (transformada, preditor, codificador)
+    if any(v is not None for v in overrides):
+        if not all(v is not None for v in overrides):
+            raise ValueError(
+                "Para definir componentes manualmente, indica os três: "
+                "transformada, preditor e codificador."
+            )
+        transf, pred, cod = transformada, preditor, codificador
+        nome_pipe = f"{transf}+{pred}+{cod}"
+    else:
+        if pipeline not in PIPELINES:
+            raise ValueError(f"Pipeline '{pipeline}' inválida. Opções: {list(PIPELINES.keys())}")
+        transf, pred, cod = PIPELINES[pipeline]
+        nome_pipe = pipeline
 
-def encode(filename_input: str | Path, filename_output: str | Path, pipeline: str = "P4") -> dict:
-    """API de compressão de ficheiro (Ponto 10a do enunciado)."""
-    if pipeline not in PIPELINES:
-        raise ValueError(f"Pipeline '{pipeline}' inválida. Opções: {list(PIPELINES.keys())}")
-
-    modo_pred, modo_ent, tam_bloco = PIPELINES[pipeline]
-    img_pil = Image.open(filename_input)
-    if img_pil.mode == "RGBA":
-        img_pil = img_pil.convert("RGB")
-    img = np.array(img_pil, dtype=np.uint8)
-
-    bitstream = comprimir_array_para_bytes(img, modo_pred, modo_ent, tam_bloco)
+    img = ler_imagem_para_tic3(filename_input)
+    bitstream, bytes_aux, pad_bits = codificar_tic3(img, transf, pred, cod, tam_bloco)
     Path(filename_output).write_bytes(bitstream)
 
+    n_orig = int(img.size)
+    n_comp = len(bitstream)
     return {
-        "pipeline": pipeline,
-        "bytes_originais": int(img.size),
-        "bytes_comprimidos": len(bitstream),
-        "bitrate_bpc": (len(bitstream) * 8.0) / img.size,
+        "formato": "TIC3",
+        "pipeline": nome_pipe,
+        "combo": f"{transf}+{pred}+{cod}",
+        "transformada": transf,
+        "preditor": pred,
+        "codificador": cod,
+        "tam_bloco": tam_bloco if cod == "GR_BLOCOS" else None,
+        "bytes_originais": n_orig,
+        "bytes_cabecalho": TIC3_HEADER_SIZE,
+        "bytes_auxiliares": bytes_aux,
+        "bits_padding": pad_bits,
+        "bytes_comprimidos": n_comp,
+        "bitrate_bpc": (n_comp * 8.0) / n_orig,
+        "racio_compressao": n_orig / n_comp if n_comp > 0 else 0.0,
     }
 
 
 def decode(filename_input: str | Path, filename_output: str | Path) -> np.ndarray:
-    """API de descompressão de ficheiro (Ponto 10b do enunciado)."""
+    """
+    API de descompressão de ficheiro (Ponto 10b do enunciado).
+    Bloqueia extensões com perdas para preservar reconstrução bit-a-bit.
+    """
+    out_path = Path(filename_output)
+    ext = out_path.suffix.lower()
+    if ext in EXTENSOES_PERDAS:
+        detalhe = (
+            " (o WebP por omissão no Pillow usa compressão com perdas e expande imagens L para RGB)"
+            if ext == ".webp"
+            else ""
+        )
+        raise ValueError(
+            f"Extensão de saída '{ext}' não permitida em modo lossless{detalhe}. "
+            "Usa .tiff, .tif, .png ou .bmp."
+        )
+
     bitstream = Path(filename_input).read_bytes()
     img_rec = descomprimir_bytes_para_array(bitstream)
-    Image.fromarray(img_rec).save(filename_output)
+    Image.fromarray(img_rec).save(out_path)
     return img_rec

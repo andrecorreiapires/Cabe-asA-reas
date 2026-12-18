@@ -955,7 +955,17 @@ def _medir_codec_pil(
 
         if dec_arr.ndim == 2:
             dec_arr = dec_arr[:, :, None]
-        lossless_ok = bool(np.array_equal(img_orig, dec_arr))
+        # WebP lossless (VP8L) não tem modo L nativo e descodifica cinzentos como RGB (R == G == B)
+        if img_orig.shape[2] == 1 and dec_arr.ndim == 3 and dec_arr.shape[2] == 3:
+            cinzento_exato = (
+                np.array_equal(dec_arr[:, :, 0], dec_arr[:, :, 1])
+                and np.array_equal(dec_arr[:, :, 1], dec_arr[:, :, 2])
+            )
+            dec_cmp = dec_arr[:, :, :1] if cinzento_exato else dec_arr
+        else:
+            dec_cmp = dec_arr
+
+        lossless_ok = bool(np.array_equal(img_orig, dec_cmp))
         bpc = (len(raw) * 8.0) / img_orig.size
         return len(raw), bpc, lossless_ok, t_enc, t_dec
     except Exception:
