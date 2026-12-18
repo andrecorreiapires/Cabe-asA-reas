@@ -1,0 +1,5 @@
+Usar transformadas Lossless (RCT e SubtractGreen)
+
+usar preditores/transformadas diferentes para cada imagem selecianando-os de forma inteligente
+
+Fazer apenas o decode do melhor pipeline

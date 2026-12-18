@@ -10,7 +10,7 @@ from matplotlib.patches import Patch
 # ==============================================================================
 # 1. CONFIGURAÇÃO E DIVISÃO 50% DESENVOLVIMENTO / 50% TESTE
 # ==============================================================================
-PASTA_IMAGENS = Path(r"Folder das imagens")
+PASTA_IMAGENS = Path("Folder das imagens")
 FICHEIRO_DIVISAO = Path("divisao_dataset.json")
 SEED = 100  # Garante reprodutibilidade científica para o artigo IEEE
 
