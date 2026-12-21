@@ -6,6 +6,8 @@ Arquitetura modular bit-a-bit compatível com `avaliar_test_final.py` (TIC3, 13 
        - 'RGB' : planos nativos (sem transformada)
        - 'SG'  : Subtract Green (R - G, G, B - G)
        - 'RCT' : Reversible Color Transform (JPEG 2000: Y, Cb, Cr)
+     Nota: imagens de 1 canal (C = 1) são normalizadas para COLOR_ID = RGB (0)
+     no cabeçalho e na codificação, evitando duplicados e inconsistências.
 
   2. Predição espacial causal 2D (por plano):
        - 'SUB'     : preditor 1D horizontal (W)
@@ -20,7 +22,8 @@ Arquitetura modular bit-a-bit compatível com `avaliar_test_final.py` (TIC3, 13 
        - 'GR_CONTEXTO'     : adaptativo causal píxel a píxel, limiar 0.75·μ (P4 original)
        - 'GR_CONTEXTO_OPT' : adaptativo causal píxel a píxel, limiar 0.50·μ (P4 otimizada)
 
-Pipeline vencedora (por omissão): RCT + AVERAGE + GR_BLOCOS (32×32).
+Modo por omissão: seleção automática por imagem ('AUTO'), minimizando o tamanho
+real em bytes do ficheiro TIC3 resultante (com cabeçalho, metadados e padding).
 Cabeçalho TIC3 (13 bytes, big-endian `>4sBHHBBBB`):
   MAGIC(4) = b"TIC3" | VERSION(1) = 3 | H(2) | W(2) | C(1) | COLOR_ID(1) | PRED_ID(1) | ENT_ID(1)
 """
@@ -29,14 +32,15 @@ from __future__ import annotations
 
 import struct
 import sys
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 from PIL import Image
 
 # ==============================================================================
-# Constantes do formato TIC3 (idênticas a `avaliar_test_final.py`)
+# Constantes do formato TIC3
 # ==============================================================================
 
 TIC3_MAGIC = b"TIC3"
@@ -59,10 +63,13 @@ CTX_RESET = 64
 
 EXTENSOES_PERDAS = (".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".avif", ".heic", ".heif")
 
-DEFAULT_PIPELINE = "RCT_AVG_BLK"
+DEFAULT_FIXED_PIPELINE = "RCT_AVG_BLK"
+DEFAULT_PIPELINE = "AUTO"
+DEFAULT_AUTO_ESPACO = "suite"
+AUTO_ESPACOS: tuple[str, ...] = ("suite", "todos")
 
 PIPELINES: dict[str, tuple[str, str, str]] = {
-    # Pipeline vencedora (por omissão)
+    # Pipeline fixa vencedora global no `dev`
     "RCT_AVG_BLK":    ("RCT", "AVERAGE", "GR_BLOCOS"),
     # Ablações em torno da vencedora (idênticas a `avaliar_test_final.py`)
     "RGB_AVG_BLK":    ("RGB", "AVERAGE", "GR_BLOCOS"),
@@ -78,6 +85,20 @@ PIPELINES: dict[str, tuple[str, str, str]] = {
     "P4":             ("RGB", "GAP",     "GR_CONTEXTO"),
     "P4_OPT":         ("RGB", "GAP",     "GR_CONTEXTO_OPT"),
 }
+
+# Conjunto a priori alinhado com SUITE_COMPLETA de `avaliar_test_final.py`
+# (definido pela arquitetura/ablações, sem usar rótulos de vencedores do `test`).
+AUTO_CANDIDATAS_SUITE: tuple[tuple[str, str, str, str], ...] = (
+    ("RCT_AVG_BLK",    "RCT", "AVERAGE", "GR_BLOCOS"),
+    ("RGB_AVG_BLK",    "RGB", "AVERAGE", "GR_BLOCOS"),
+    ("SG_AVG_BLK",     "SG",  "AVERAGE", "GR_BLOCOS"),
+    ("RCT_GAP_BLK",    "RCT", "GAP",     "GR_BLOCOS"),
+    ("RCT_AVG_GLB",    "RCT", "AVERAGE", "GR_GLOBAL"),
+    ("RCT_AVG_CTX",    "RCT", "AVERAGE", "GR_CONTEXTO"),
+    ("RCT_AVG_CTXOPT", "RCT", "AVERAGE", "GR_CONTEXTO_OPT"),
+    ("P4",             "RGB", "GAP",     "GR_CONTEXTO"),
+    ("P4_OPT",         "RGB", "GAP",     "GR_CONTEXTO_OPT"),
+)
 
 
 # ==============================================================================
@@ -526,7 +547,7 @@ def _escrever_simbolo_gr_inline(
 
 
 # ==============================================================================
-# 5. Codificação / Descodificação TIC3
+# 5. Codificação / Descodificação TIC3 e Seleção Automática por Imagem
 # ==============================================================================
 
 def _normalizar_array_imagem(img: np.ndarray) -> np.ndarray:
@@ -537,11 +558,15 @@ def _normalizar_array_imagem(img: np.ndarray) -> np.ndarray:
     if arr.ndim == 2:
         arr = arr[:, :, None]
     elif arr.ndim != 3 or arr.shape[2] not in (1, 3):
-        raise ValueError(f"Shape de imagem não suportado: {arr.shape}. Esperado (H, W), (H, W, 1) ou (H, W, 3).")
+        raise ValueError(
+            f"Shape de imagem não suportado: {arr.shape}. Esperado (H, W), (H, W, 1) ou (H, W, 3)."
+        )
 
     h, w, _ = arr.shape
     if h <= 0 or w <= 0 or h > 65535 or w > 65535:
-        raise ValueError(f"Dimensões fora do limite uint16 do cabeçalho TIC3 (1..65535): ({h}, {w}).")
+        raise ValueError(
+            f"Dimensões fora do limite uint16 do cabeçalho TIC3 (1..65535): ({h}, {w})."
+        )
     return np.ascontiguousarray(arr)
 
 
@@ -582,32 +607,32 @@ def inspecionar_cabecalho_tic3(data: bytes) -> dict:
     }
 
 
-def codificar_tic3(
-    img: np.ndarray,
-    transformada: str = "RCT",
-    preditor: str = "AVERAGE",
-    codificador: str = "GR_BLOCOS",
+def obter_candidatas_auto(espaco: str = DEFAULT_AUTO_ESPACO) -> list[tuple[str, str, str, str]]:
+    """Devolve a lista a priori de candidatas (nome, transformada, preditor, codificador)."""
+    if espaco == "suite":
+        return list(AUTO_CANDIDATAS_SUITE)
+    if espaco == "todos":
+        return [
+            (f"{tr}_{pr}_{cod}", tr, pr, cod)
+            for tr in TRANSFORMADAS
+            for pr in PREDITORES
+            for cod in CODIFICADORES
+        ]
+    raise ValueError(f"Espaço AUTO inválido: '{espaco}'. Opções: {AUTO_ESPACOS}")
+
+
+def _codificar_tic3_interno(
+    img_norm: np.ndarray,
+    transformada: str,
+    preditor: str,
+    codificador: str,
     tam_bloco: int = TAMANHO_BLOCO,
-) -> tuple[bytes, int, int]:
-    """
-    Codifica imagem uint8 (H, W) ou (H, W, C) em bitstream TIC3.
-    Devolve (bytes_tic3, bytes_auxiliares, bits_padding).
-
-    GR_BLOCOS       escreve símbolos em ordem raster (causal para o GAP).
-    GR_CONTEXTO     usa limiar 0.75·μ (4*N*2^k < 3*A), P4 original.
-    GR_CONTEXTO_OPT usa limiar 0.50·μ (2*N*2^k < 1*A), P4 otimizada.
-    """
-    if transformada not in COLOR_ID:
-        raise ValueError(f"Transformada inválida: '{transformada}'. Opções: {TRANSFORMADAS}")
-    if preditor not in PRED_ID:
-        raise ValueError(f"Preditor inválido: '{preditor}'. Opções: {PREDITORES}")
-    if codificador not in ENT_ID:
-        raise ValueError(f"Codificador inválido: '{codificador}'. Opções: {CODIFICADORES}")
-    if not (1 <= tam_bloco <= 255):
-        raise ValueError(f"Tamanho de bloco deve estar em [1, 255] (recebeu {tam_bloco}).")
-
-    img_norm = _normalizar_array_imagem(img)
+    planos_precalc: Optional[np.ndarray] = None,
+    res_cache: Optional[dict[tuple[str, str, int], tuple[np.ndarray, np.ndarray]]] = None,
+) -> tuple[bytes, int, int, str]:
+    """Executa a codificação TIC3 normalizando C=1 para RGB no cabeçalho."""
     h, w, c = img_norm.shape
+    tr_efetiva = "RGB" if c == 1 else transformada
 
     header = struct.pack(
         TIC3_HEADER_FMT,
@@ -616,12 +641,16 @@ def codificar_tic3(
         h,
         w,
         c,
-        COLOR_ID[transformada],
+        COLOR_ID[tr_efetiva],
         PRED_ID[preditor],
         ENT_ID[codificador],
     )
 
-    planos = aplicar_transformada(img_norm, transformada)
+    planos = (
+        planos_precalc
+        if planos_precalc is not None
+        else aplicar_transformada(img_norm, tr_efetiva)
+    )
     bw = BitWriter()
     bits_auxiliares = 0
 
@@ -630,12 +659,18 @@ def codificar_tic3(
         bits_auxiliares += 8
 
     for ch in range(c):
-        lo, hi = limites_canal(transformada, ch)
-        nbits_esc = bits_escape_canal(transformada, ch)
-        plane = planos[:, :, ch]
-        pred = prever_plano_vetorizado(plane, preditor, lo, hi)
-        res = plane - pred
-        u_arr = _zigzag_vetorizado(res)
+        lo, hi = limites_canal(tr_efetiva, ch)
+        nbits_esc = bits_escape_canal(tr_efetiva, ch)
+        cache_key = (tr_efetiva, preditor, ch)
+        if res_cache is not None and cache_key in res_cache:
+            res, u_arr = res_cache[cache_key]
+        else:
+            plane = planos[:, :, ch]
+            pred = prever_plano_vetorizado(plane, preditor, lo, hi)
+            res = plane - pred
+            u_arr = _zigzag_vetorizado(res)
+            if res_cache is not None:
+                res_cache[cache_key] = (res, u_arr)
 
         if codificador == "GR_GLOBAL":
             k_opt = _melhor_k_vetorizado(u_arr, nbits_esc)
@@ -727,7 +762,152 @@ def codificar_tic3(
     pad_bits = bw.align_to_byte()
     bytes_tic3 = header + bytes(bw.buf)
     bytes_auxiliares = (bits_auxiliares + 7) // 8
+    return bytes_tic3, bytes_auxiliares, pad_bits, tr_efetiva
+
+
+def codificar_tic3(
+    img: np.ndarray,
+    transformada: str = "RCT",
+    preditor: str = "AVERAGE",
+    codificador: str = "GR_BLOCOS",
+    tam_bloco: int = TAMANHO_BLOCO,
+) -> tuple[bytes, int, int]:
+    """
+    Codifica imagem uint8 (H, W) ou (H, W, C) em bitstream TIC3.
+    Devolve (bytes_tic3, bytes_auxiliares, bits_padding).
+
+    Para imagens de 1 canal (C = 1), o cabeçalho grava sempre COLOR_ID = RGB (0).
+    GR_BLOCOS       escreve símbolos em ordem raster (causal para o GAP).
+    GR_CONTEXTO     usa limiar 0.75·μ (4*N*2^k < 3*A), P4 original.
+    GR_CONTEXTO_OPT usa limiar 0.50·μ (2*N*2^k < 1*A), P4 otimizada.
+    """
+    if transformada not in COLOR_ID:
+        raise ValueError(f"Transformada inválida: '{transformada}'. Opções: {TRANSFORMADAS}")
+    if preditor not in PRED_ID:
+        raise ValueError(f"Preditor inválido: '{preditor}'. Opções: {PREDITORES}")
+    if codificador not in ENT_ID:
+        raise ValueError(f"Codificador inválido: '{codificador}'. Opções: {CODIFICADORES}")
+    if not (1 <= tam_bloco <= 255):
+        raise ValueError(f"Tamanho de bloco deve estar em [1, 255] (recebeu {tam_bloco}).")
+
+    img_norm = _normalizar_array_imagem(img)
+    bytes_tic3, bytes_auxiliares, pad_bits, _ = _codificar_tic3_interno(
+        img_norm, transformada, preditor, codificador, tam_bloco
+    )
     return bytes_tic3, bytes_auxiliares, pad_bits
+
+
+def codificar_tic3_auto(
+    img: np.ndarray,
+    *,
+    candidatas: Optional[Sequence[tuple[str, str, str, str]]] = None,
+    espaco: str = DEFAULT_AUTO_ESPACO,
+    tam_bloco: int = TAMANHO_BLOCO,
+) -> tuple[bytes, int, int, dict]:
+    """
+    Avalia as pipelines candidatas apenas sobre a própria imagem de entrada e
+    escolhe o bitstream TIC3 de menor tamanho real em bytes (com cabeçalho,
+    metadados de bloco e padding). Em empate exato, preserva a primeira na
+    ordem canónica das candidatas.
+
+    Agrupa a execução por (transformada_efetiva, preditor) para reutilizar
+    planos e resíduos sem aumentar o pico de RAM.
+    """
+    if not (1 <= tam_bloco <= 255):
+        raise ValueError(f"Tamanho de bloco deve estar em [1, 255] (recebeu {tam_bloco}).")
+
+    img_norm = _normalizar_array_imagem(img)
+    _, _, c = img_norm.shape
+    n_orig = int(img_norm.size)
+
+    lista_cand = list(candidatas) if candidatas is not None else obter_candidatas_auto(espaco)
+    if not lista_cand:
+        raise ValueError("Lista de candidatas para seleção automática está vazia.")
+
+    # Deduplica combinações equivalentes (ex.: C=1 colapsa RGB/SG/RCT em RGB)
+    dedup: dict[tuple[str, str, str], tuple[int, str, str, str, str]] = {}
+    for ordem, (nome, tr, pr, cod) in enumerate(lista_cand):
+        if tr not in COLOR_ID:
+            raise ValueError(f"Transformada inválida: '{tr}'. Opções: {TRANSFORMADAS}")
+        if pr not in PRED_ID:
+            raise ValueError(f"Preditor inválido: '{pr}'. Opções: {PREDITORES}")
+        if cod not in ENT_ID:
+            raise ValueError(f"Codificador inválido: '{cod}'. Opções: {CODIFICADORES}")
+
+        tr_ef = "RGB" if c == 1 else tr
+        chave = (tr_ef, pr, cod)
+        if chave not in dedup:
+            nome_exib = nome if tr_ef == tr else f"{tr_ef}+{pr}+{cod}"
+            dedup[chave] = (ordem, nome_exib, tr_ef, pr, cod)
+        else:
+            ord_ant, nome_ant, _, _, _ = dedup[chave]
+            if tr_ef == tr and "+" in nome_ant:
+                dedup[chave] = (ord_ant, nome, tr_ef, pr, cod)
+
+    # Agrupa por transformada efetiva e depois por preditor (baixo pico de RAM)
+    grupos: dict[str, dict[str, list[tuple[int, str, str, str, str]]]] = {}
+    for item in dedup.values():
+        _, _, tr_ef, pr, _ = item
+        grupos.setdefault(tr_ef, {}).setdefault(pr, []).append(item)
+
+    melhor_bytes: Optional[bytes] = None
+    melhor_info: Optional[dict] = None
+    resultados: list[dict] = []
+
+    for tr_ef, por_pred in grupos.items():
+        planos = aplicar_transformada(img_norm, tr_ef)
+        for pr, itens in por_pred.items():
+            res_cache: dict[tuple[str, str, int], tuple[np.ndarray, np.ndarray]] = {}
+            for ordem, nome_exib, _, _, cod in itens:
+                t0 = time.perf_counter()
+                bs, b_aux, p_bits, _ = _codificar_tic3_interno(
+                    img_norm,
+                    tr_ef,
+                    pr,
+                    cod,
+                    tam_bloco=tam_bloco,
+                    planos_precalc=planos,
+                    res_cache=res_cache,
+                )
+                dt = time.perf_counter() - t0
+                n_comp = len(bs)
+                reg = {
+                    "ordem": ordem,
+                    "pipeline": nome_exib,
+                    "combo": f"{tr_ef}+{pr}+{cod}",
+                    "transformada": tr_ef,
+                    "preditor": pr,
+                    "codificador": cod,
+                    "bytes_comprimidos": n_comp,
+                    "bytes_auxiliares": b_aux,
+                    "bits_padding": p_bits,
+                    "bitrate_bpc": (n_comp * 8.0) / n_orig,
+                    "tempo_enc_s": dt,
+                }
+                resultados.append(reg)
+
+                if melhor_info is None or (n_comp, ordem) < (
+                    melhor_info["bytes_comprimidos"],
+                    melhor_info["ordem"],
+                ):
+                    melhor_bytes = bs
+                    melhor_info = reg
+
+    assert melhor_bytes is not None and melhor_info is not None
+    resultados.sort(key=lambda r: (r["bytes_comprimidos"], r["ordem"]))
+
+    info = {
+        "auto_espaco": espaco if candidatas is None else "personalizado",
+        "n_candidatas_definidas": len(lista_cand),
+        "n_candidatas": len(resultados),
+        "pipeline_vencedora": melhor_info["pipeline"],
+        "combo": melhor_info["combo"],
+        "transformada": melhor_info["transformada"],
+        "preditor": melhor_info["preditor"],
+        "codificador": melhor_info["codificador"],
+        "candidatas": resultados,
+    }
+    return melhor_bytes, melhor_info["bytes_auxiliares"], melhor_info["bits_padding"], info
 
 
 def descodificar_tic3(data: bytes) -> np.ndarray:
@@ -847,9 +1027,19 @@ def comprimir_array_para_bytes(
     codificador: str = "GR_BLOCOS",
     tam_bloco: int = TAMANHO_BLOCO,
 ) -> bytes:
-    """Atalho que comprime um array numpy uint8 para bytes TIC3."""
+    """Atalho que comprime um array numpy uint8 para bytes TIC3 com pipeline fixa."""
     bitstream, _, _ = codificar_tic3(img, transformada, preditor, codificador, tam_bloco)
     return bitstream
+
+
+def comprimir_array_auto_para_bytes(
+    img: np.ndarray,
+    espaco: str = DEFAULT_AUTO_ESPACO,
+    tam_bloco: int = TAMANHO_BLOCO,
+) -> tuple[bytes, dict]:
+    """Atalho que seleciona automaticamente a melhor pipeline TIC3 por imagem."""
+    bitstream, _, _, info = codificar_tic3_auto(img, espaco=espaco, tam_bloco=tam_bloco)
+    return bitstream, info
 
 
 def descomprimir_bytes_para_array(buf: bytes) -> np.ndarray:
@@ -864,15 +1054,15 @@ def ler_imagem_para_tic3(caminho: str | Path) -> np.ndarray:
     """Lê uma imagem com Pillow e normaliza para uint8 (H, W, 1) ou (H, W, 3)."""
     with Image.open(caminho) as im:
         if im.mode == "L":
-            arr = np.asarray(im, dtype=np.uint8)[:, :, None]
+            arr = np.array(im, dtype=np.uint8)[:, :, None]
         elif im.mode == "RGB":
-            arr = np.asarray(im, dtype=np.uint8)
+            arr = np.array(im, dtype=np.uint8)
         else:
             print(
                 f"[AVISO] '{caminho}' tem modo '{im.mode}'; convertido para 'RGB' (8-bit).",
                 file=sys.stderr,
             )
-            arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            arr = np.array(im.convert("RGB"), dtype=np.uint8)
     return _normalizar_array_imagem(arr)
 
 
@@ -885,37 +1075,76 @@ def encode(
     preditor: Optional[str] = None,
     codificador: Optional[str] = None,
     tam_bloco: int = TAMANHO_BLOCO,
+    auto_espaco: str = DEFAULT_AUTO_ESPACO,
 ) -> dict:
     """
     API de compressão de ficheiro (Ponto 10a do enunciado).
-    Por omissão usa a pipeline vencedora RCT+AVERAGE+GR_BLOCOS (32×32).
+    Por omissão usa seleção automática ('AUTO') minimizando o tamanho real TIC3.
+    Permite ainda selecionar uma pipeline fixa nomeada ou as 3 componentes manuais.
     """
+    img = ler_imagem_para_tic3(filename_input)
     overrides = (transformada, preditor, codificador)
+
     if any(v is not None for v in overrides):
         if not all(v is not None for v in overrides):
             raise ValueError(
                 "Para definir componentes manualmente, indica os três: "
                 "transformada, preditor e codificador."
             )
-        transf, pred, cod = transformada, preditor, codificador
+        transf_req, pred, cod = transformada, preditor, codificador
+        assert transf_req is not None and pred is not None and cod is not None
+        bitstream, bytes_aux, pad_bits = codificar_tic3(img, transf_req, pred, cod, tam_bloco)
+        transf = "RGB" if img.shape[2] == 1 else transf_req
+        modo_selecao = "MANUAL"
         nome_pipe = f"{transf}+{pred}+{cod}"
+        pipe_venc = nome_pipe
+        espaco_usado = None
+        n_candidatas = 1
+        candidatas_info: list[dict] = []
+    elif pipeline == "AUTO":
+        bitstream, bytes_aux, pad_bits, auto_info = codificar_tic3_auto(
+            img, espaco=auto_espaco, tam_bloco=tam_bloco
+        )
+        transf_req = None
+        transf = auto_info["transformada"]
+        pred = auto_info["preditor"]
+        cod = auto_info["codificador"]
+        modo_selecao = "AUTO"
+        nome_pipe = "AUTO"
+        pipe_venc = auto_info["pipeline_vencedora"]
+        espaco_usado = auto_info["auto_espaco"]
+        n_candidatas = auto_info["n_candidatas"]
+        candidatas_info = auto_info["candidatas"]
     else:
         if pipeline not in PIPELINES:
-            raise ValueError(f"Pipeline '{pipeline}' inválida. Opções: {list(PIPELINES.keys())}")
-        transf, pred, cod = PIPELINES[pipeline]
+            raise ValueError(
+                f"Pipeline '{pipeline}' inválida. Opções: ['AUTO', *list(PIPELINES.keys())] -> "
+                f"{['AUTO'] + list(PIPELINES.keys())}"
+            )
+        transf_req, pred, cod = PIPELINES[pipeline]
+        bitstream, bytes_aux, pad_bits = codificar_tic3(img, transf_req, pred, cod, tam_bloco)
+        transf = "RGB" if img.shape[2] == 1 else transf_req
+        modo_selecao = "MANUAL"
         nome_pipe = pipeline
+        pipe_venc = pipeline
+        espaco_usado = None
+        n_candidatas = 1
+        candidatas_info = []
 
-    img = ler_imagem_para_tic3(filename_input)
-    bitstream, bytes_aux, pad_bits = codificar_tic3(img, transf, pred, cod, tam_bloco)
     Path(filename_output).write_bytes(bitstream)
 
     n_orig = int(img.size)
     n_comp = len(bitstream)
     return {
         "formato": "TIC3",
+        "modo_selecao": modo_selecao,
         "pipeline": nome_pipe,
+        "pipeline_vencedora": pipe_venc,
+        "auto_espaco": espaco_usado,
+        "n_candidatas": n_candidatas,
         "combo": f"{transf}+{pred}+{cod}",
         "transformada": transf,
+        "transformada_solicitada": transf_req if transf_req is not None else transf,
         "preditor": pred,
         "codificador": cod,
         "tam_bloco": tam_bloco if cod == "GR_BLOCOS" else None,
@@ -926,6 +1155,7 @@ def encode(
         "bytes_comprimidos": n_comp,
         "bitrate_bpc": (n_comp * 8.0) / n_orig,
         "racio_compressao": n_orig / n_comp if n_comp > 0 else 0.0,
+        "candidatas": candidatas_info,
     }
 
 

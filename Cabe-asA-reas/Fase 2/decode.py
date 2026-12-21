@@ -5,13 +5,24 @@ Sintaxe:
     python decode.py NomeficheiroEntrada NomeFicheiroSaida
 """
 import argparse
+import sys
 import time
-from pathlib import Path
 
-from codec_core import decode, inspecionar_cabecalho_tic3
+from codec_core import TIC3_HEADER_SIZE, decode, inspecionar_cabecalho_tic3
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser(
         prog="decode",
         description="Descomprime um ficheiro .ticodec (formato TIC3) para imagem sem perdas.",
@@ -20,7 +31,10 @@ def main() -> None:
     parser.add_argument("filename_output", help="Caminho da imagem reconstruída de saída (.tiff, .png, .bmp)")
     args = parser.parse_args()
 
-    info = inspecionar_cabecalho_tic3(Path(args.filename_input).read_bytes())
+    # Lê apenas os 13 bytes do cabeçalho para não duplicar a leitura integral do ficheiro.
+    with open(args.filename_input, "rb") as f:
+        cabecalho = f.read(TIC3_HEADER_SIZE)
+    info = inspecionar_cabecalho_tic3(cabecalho)
 
     t0 = time.perf_counter()
     img = decode(args.filename_input, args.filename_output)
